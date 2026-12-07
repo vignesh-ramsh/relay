@@ -360,15 +360,25 @@ class RelayProvider(
         )
 
     async def health(self) -> dict:
+        """The standard report (admin/_health.py describes it) plus the original keys."""
         hook_count = sum(len(fns) for fns in self._hooks.values())
+        cache_backend = "redix" if self._redix is not None else "in-process fallback"
+        queue_backend = "lineup (TaskIQ + Redis)" if self._kernel.has("lineup") else "in-process fallback"
         return {
             "ok": True,
             "hooks_registered": hook_count,
             "whitelisted_functions": len(self._whitelisted),
-            "cache_lock_backend": "redix" if self._redix is not None else "in-process fallback",
-            "queue_backend": "lineup (TaskIQ + Redis)"
-            if self._kernel.has("lineup")
-            else "in-process fallback",
+            "cache_lock_backend": cache_backend,
+            "queue_backend": queue_backend,
+            "summary": "API functions, hooks and background jobs.",
+            "checks": [
+                {"label": "Cache and locks", "status": "ok" if self._redix is not None else "warning", "detail": f"Using {cache_backend}" + ("" if self._redix is not None else " - not shared between workers")},
+                {"label": "Background jobs", "status": "ok" if self._kernel.has("lineup") else "warning", "detail": f"Using {queue_backend}" + ("" if self._kernel.has("lineup") else " - jobs run inside the request process")},
+            ],
+            "metrics": [
+                {"label": "API functions", "value": len(self._whitelisted)},
+                {"label": "Hooks", "value": hook_count},
+            ],
         }
 
     # ------------------------------------------------------------------ #
