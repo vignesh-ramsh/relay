@@ -370,7 +370,6 @@ class RelayProvider(
             "whitelisted_functions": len(self._whitelisted),
             "cache_lock_backend": cache_backend,
             "queue_backend": queue_backend,
-            "summary": "API functions, hooks and background jobs.",
             "checks": [
                 {"label": "Cache and locks", "status": "ok" if self._redix is not None else "warning", "detail": f"Using {cache_backend}" + ("" if self._redix is not None else " - not shared between workers")},
                 {"label": "Background jobs", "status": "ok" if self._kernel.has("lineup") else "warning", "detail": f"Using {queue_backend}" + ("" if self._kernel.has("lineup") else " - jobs run inside the request process")},
