@@ -1,5 +1,7 @@
 [plugin]
 name = "relay"
+title = "Relay"
+description = "The API server: whitelisted functions, hooks, tasks and reads."
 version = "0.1.0"
 capability = "relay"
 requires = ["pgdb"]
