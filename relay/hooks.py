@@ -23,6 +23,7 @@ class HooksMixin:
     # reasoning behind each of these.
     _kernel: Any
     _hooks: dict[tuple[str, str], list[HookFn]]
+    _hook_origins: list[tuple[str, str, HookFn, str]]
     _loading_table: str | None
     _loading_plugin: str | None
 
@@ -60,7 +61,31 @@ class HooksMixin:
     def add_hook(self, table: str, event: HookEvent, fn: HookFn) -> HookFn:
         """Callable directly, and what the decorators below delegate to."""
         self._hooks.setdefault((table, event), []).append(fn)
+        plugin = self._loading_plugin or self._kernel.current_plugin() or "<direct>"
+        self._hook_origins.append((table, event, fn, plugin))
         return fn
+
+    def hooks(self) -> list[dict[str, Any]]:
+        """Every registered table hook, for introspection (`arc events`): [{table, event, handler, plugin, file,
+        line, position}], sorted by table then event. `position` is the order it runs in among the hooks of the
+        same table and event (registration order). Read-only: nothing here can change what runs."""
+        position: dict[tuple[str, str], int] = {}
+        rows: list[dict[str, Any]] = []
+        for table, event, fn, plugin in self._hook_origins:
+            position[(table, event)] = position.get((table, event), 0) + 1
+            code = getattr(getattr(fn, "__wrapped__", fn), "__code__", None)
+            rows.append(
+                {
+                    "table": table,
+                    "event": event,
+                    "handler": getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None) or repr(fn),
+                    "plugin": plugin,
+                    "file": code.co_filename if code else None,
+                    "line": code.co_firstlineno if code else None,
+                    "position": position[(table, event)],
+                }
+            )
+        return sorted(rows, key=lambda row: (row["table"], row["event"], row["position"]))
 
     def _decorator_for(self, event: HookEvent) -> Callable[[HookFn], HookFn]:
         def decorator(fn: HookFn) -> HookFn:

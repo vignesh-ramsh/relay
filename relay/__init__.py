@@ -164,6 +164,9 @@ class RelayProvider(
         self._list_default_limit = list_default_limit
         self._list_max_limit = list_max_limit
         self._hooks: dict[tuple[str, str], list[HookFn]] = {}
+        # (table, event, fn, plugin) in registration order: what `hooks()` reports. `_hooks` stays the dispatch
+        # table; this only remembers which plugin each hook came from.
+        self._hook_origins: list[tuple[str, str, HookFn, str]] = []
         self._whitelisted: dict[str, WhitelistedFunction] = {}
         # only set while register_hooks()/register_api() is importing one
         # file — lets the decorators below know which table/plugin they're
