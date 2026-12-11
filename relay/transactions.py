@@ -18,6 +18,7 @@ one of several mixins RelayProvider (relay/__init__.py) inherits from;
 from __future__ import annotations
 
 import contextlib
+import math
 from typing import Any
 
 from .ambient import (
@@ -30,11 +31,108 @@ from .ambient import (
 )
 from .shapes import HookEvent, RelayError, _DryRunRollback
 
+# save(..., lock=True)'s wait limit. The setting is declared in register()
+# (relay/__init__.py) and resolved once at boot onto the provider
+# (self._lock_timeout), the same way list()'s row cap is; this default is only
+# what the setting starts at before anyone runs `arc settings set` for it.
+RELAY_LOCK_TIMEOUT_KEY = "relay_lock_timeout_seconds"
+DEFAULT_LOCK_TIMEOUT = 5.0
+
+# Postgres error classes _lock_row turns into a RelayError (409). Matched on the
+# SQLSTATE the driver exposes rather than on asyncpg's exception classes, so
+# relay does not have to import asyncpg just to name them.
+_SQLSTATE_LOCK_NOT_AVAILABLE = "55P03"  # NOWAIT refused, or lock_timeout ran out
+_SQLSTATE_DEADLOCK = "40P01"
+
 
 class TransactionsMixin:
     # Set by RelayProvider.__init__ — see relay/__init__.py for the full
     # reasoning behind this.
     _psqldb: Any
+    _lock_timeout: float
+
+    async def _lock_row(self, conn: Any, table: str, row_id: Any, timeout: float) -> None:
+        """One row: see _lock_rows."""
+        await self._lock_rows(conn, table, [row_id], timeout)
+
+    async def _lock_rows(self, conn: Any, table: str, row_ids: list, timeout: float) -> None:
+        """Takes Postgres's own row lock (`SELECT ... FOR UPDATE`) on one or
+        more rows, on `conn`, so it is held until the transaction that `conn` is in
+        commits or rolls back (nothing here releases it earlier, and a
+        crashed process drops its connection, which releases it too).
+
+        Must be called INSIDE the write's transaction and BEFORE the row is
+        read for ctx.old: under READ COMMITTED a statement that runs after the
+        lock wait sees the row as the previous writer left it, so every hook
+        works on fresh data instead of on a snapshot taken before the wait.
+
+        timeout <= 0 means "do not wait": `FOR UPDATE NOWAIT`, which fails
+        straight away if anyone else holds the row. Anything above that waits
+        up to that many seconds (Postgres's lock_timeout, so the limit is
+        enforced by the database, not by a Python timer that could leave the
+        statement running). Either way a lock that could not be taken is a 409
+        RelayError (code `row_locked`), and a deadlock Postgres broke by
+        aborting this write is a 409 too (code `deadlock`): both mean "someone
+        else is working on this row, try again".
+
+        A row that does not exist locks nothing and returns normally; the
+        update that follows then reports it as missing, exactly as it always
+        did. The same transaction asking again for a row it already holds
+        (a hook's nested save(lock=True) on the row its outer write locked)
+        never waits: Postgres lets a transaction re-lock its own rows. A write
+        that opens its OWN transaction with new_transaction=True is a different
+        connection, so it does wait on the outer one's lock — and with a
+        timeout, that surfaces as a 409 instead of hanging forever.
+
+        Several rows are locked in ONE statement, in id order (`ORDER BY id`:
+        Postgres locks rows in the order they come out of the sort). Two
+        batches that overlap therefore always reach the shared rows in the same
+        order, which is what stops them from deadlocking each other. All rows
+        share one wait limit: the timeout is for the whole statement, not per
+        row. Ids that match no row are ignored.
+
+        `table` is already known to pgdb (the caller's schema() check ran
+        first), so quoting it the way pgdb does is safe."""
+        if not row_ids:
+            return
+        # Duplicates removed up front: one row asked for twice is still one lock.
+        row_ids = list(dict.fromkeys(row_ids))
+        what = f"row {row_ids[0]}" if len(row_ids) == 1 else f"at least one of {len(row_ids)} rows"
+        statement = f'SELECT 1 FROM "{table}" WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE'
+        try:
+            if timeout <= 0:
+                # fetch(), never fetchval(): fetchval asks the server for ONE
+                # row, and `FOR UPDATE` only locks the rows it actually
+                # returns — so with several ids only the first (in id order)
+                # would be locked and the rest silently left free.
+                await conn.fetch(statement.replace("FOR UPDATE", "FOR UPDATE NOWAIT"), row_ids)
+                return
+            previous = await conn.fetchval("SELECT current_setting('lock_timeout')")
+            milliseconds = max(1, math.ceil(timeout * 1000))
+            # set_config(..., true) is SET LOCAL: it lasts to the end of the
+            # transaction, which for a nested write (a savepoint on the outer
+            # write's connection) would otherwise leak this timeout into
+            # everything the outer write does next — hence the restore below.
+            await conn.execute("SELECT set_config('lock_timeout', $1, true)", f"{milliseconds}ms")
+            await conn.fetch(statement, row_ids)
+            await conn.execute("SELECT set_config('lock_timeout', $1, true)", previous)
+        except Exception as exc:
+            # Only on failure paths: the (sub)transaction is aborted by now, so
+            # there is nothing to restore — rolling it back reverts SET LOCAL.
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate == _SQLSTATE_LOCK_NOT_AVAILABLE:
+                raise RelayError(
+                    f"'{table}' {what} is being changed by someone else right now — try again in a moment.",
+                    status=409,
+                    code="row_locked",
+                ) from exc
+            if sqlstate == _SQLSTATE_DEADLOCK:
+                raise RelayError(
+                    f"'{table}' {what} was in a deadlock with another write; this write was cancelled — try again.",
+                    status=409,
+                    code="deadlock",
+                ) from exc
+            raise
 
     @contextlib.asynccontextmanager
     async def _connection(self, *, new_transaction: bool = False):

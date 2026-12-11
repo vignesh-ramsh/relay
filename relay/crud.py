@@ -70,6 +70,28 @@ class CrudMixin:
     # Set by RelayProvider.__init__ — see relay/__init__.py for the full
     # reasoning behind this.
     _psqldb: Any
+    _lock_timeout: float
+
+    def _resolve_row_lock(
+        self, caller: str, lock: bool, lock_timeout: float | None
+    ) -> float | None:
+        """save()/save_many()/delete()'s `lock`/`lock_timeout` pair -> the
+        number of seconds to wait for the row lock, or None for "take no
+        lock". Checked before anything is opened, so a bad combination never
+        half-happens. 0 means "do not wait" (see TransactionsMixin._lock_rows);
+        None given with lock=True means the relay_lock_timeout_seconds setting."""
+        if lock_timeout is not None and not lock:
+            raise query.QueryError(
+                f"{caller}(): lock_timeout only means something together with lock=True."
+            )
+        if lock_timeout is not None and lock_timeout < 0:
+            raise query.QueryError(
+                f"{caller}(): lock_timeout cannot be negative (got {lock_timeout!r}); "
+                f"use 0 for 'do not wait at all'."
+            )
+        if not lock:
+            return None
+        return self._lock_timeout if lock_timeout is None else lock_timeout
 
     async def _insert(
         self, table: str, data: dict, *, by: str | None = None, new_transaction: bool = False
@@ -108,7 +130,11 @@ class CrudMixin:
         *,
         by: str | None = None,
         new_transaction: bool = False,
+        lock_timeout: float | None = None,
     ) -> dict | None:
+        """`lock_timeout` None = take no row lock (today's behavior). A number
+        = lock the row first, waiting at most that many seconds, 0 meaning
+        "fail at once if it is taken" — see TransactionsMixin._lock_row."""
         self._psqldb.schema(table)
         ctx = HookContext(table=table, payload=dict(data))
         dry_run = _dry_run.get()
@@ -119,6 +145,10 @@ class CrudMixin:
                 try:
                     async with self._transaction_or_dry_run(conn, dry_run):
                         ctx.conn = conn
+                        if lock_timeout is not None:
+                            # Before ctx.old is read, so hooks see the row as the
+                            # previous writer left it, not as it was before the wait.
+                            await self._lock_row(conn, table, id, lock_timeout)
                         if self._has_hooks(table, PRECOMMIT_EVENTS | POSTCOMMIT_EVENTS):
                             # pgdb.get() already returns a plain dict (or None)
                             ctx.old = await self._psqldb.get(table, id, conn=conn)
@@ -166,6 +196,7 @@ class CrudMixin:
         allow_update: bool,
         by: str | None,
         new_transaction: bool,
+        lock_timeout: float | None = None,
     ) -> dict:
         """The shared lookup-then-branch body save() runs either with or
         without its own lock wrapped around it — see save() for which.
@@ -189,7 +220,12 @@ class CrudMixin:
                 )
             payload = {k: v for k, v in data.items() if k not in match_on}
             return await self._update(
-                table, matches[0]["id"], payload, by=by, new_transaction=new_transaction
+                table,
+                matches[0]["id"],
+                payload,
+                by=by,
+                new_transaction=new_transaction,
+                lock_timeout=lock_timeout,
             )
         if not allow_insert:
             raise query.QueryError(
@@ -214,6 +250,8 @@ class CrudMixin:
         allow_update: bool = True,
         by: str | None = None,
         new_transaction: bool = False,
+        lock: bool = False,
+        lock_timeout: float | None = None,
         skip_hooks: bool = False,
         skip_validate: bool = False,
         skip_before_save: bool = False,
@@ -222,6 +260,24 @@ class CrudMixin:
         skip_on_rollback: bool = False,
     ) -> dict:
         """Insert-or-update, one method (docs/arc-relay.MD §2.1).
+
+        lock=True takes Postgres's own row lock on the row being UPDATED
+        (`SELECT ... FOR UPDATE`) at the start of the write's transaction,
+        before any hook runs, and keeps it until that transaction commits or
+        rolls back — so a second writer to the same row either waits for this
+        one to finish and then works on the result (its hooks' ctx.old is the
+        row as this write left it), or is turned away. How long it waits is
+        `lock_timeout` seconds, default the `relay_lock_timeout_seconds`
+        setting (5). `lock_timeout=0` means do not wait at all: if the row is
+        taken the call fails at once. Running out of time, or being refused,
+        raises RelayError(status=409, code="row_locked"); a deadlock Postgres
+        resolved against this write is a 409 with code "deadlock". Both mean
+        nothing was written and the caller may simply try again.
+
+        What lock=True does NOT lock: an insert (there is no row yet; use
+        match_on with a unique field for that), or any other row a hook
+        touches. It needs `lock_timeout` to be omitted or >= 0, and
+        `lock_timeout` is only valid together with lock=True.
 
         allow_insert/allow_update (both default True — today's original
         behavior, unchanged) let a caller block one side of that decision:
@@ -295,6 +351,7 @@ class CrudMixin:
                 "save(): allow_insert and allow_update cannot both be False — "
                 "at least one must stay True for this call to ever succeed."
             )
+        row_lock_timeout = self._resolve_row_lock("save", lock, lock_timeout)
         skip = _resolve_skip_events(
             skip_hooks,
             validate=skip_validate,
@@ -313,7 +370,12 @@ class CrudMixin:
                     )
                 payload = {k: v for k, v in data.items() if k != "id"}
                 updated = await self._update(
-                    table, data["id"], payload, by=by, new_transaction=new_transaction
+                    table,
+                    data["id"],
+                    payload,
+                    by=by,
+                    new_transaction=new_transaction,
+                    lock_timeout=row_lock_timeout,
                 )
                 if updated is None:
                     raise query.QueryError(
@@ -334,6 +396,7 @@ class CrudMixin:
                         allow_update=allow_update,
                         by=by,
                         new_transaction=new_transaction,
+                        lock_timeout=row_lock_timeout,
                     )
                 # str() every value so the same logical key always locks the
                 # same name regardless of how the caller spelled it (UUID vs
@@ -351,6 +414,7 @@ class CrudMixin:
                         allow_update=allow_update,
                         by=by,
                         new_transaction=new_transaction,
+                        lock_timeout=row_lock_timeout,
                     )
 
             if not allow_insert:
@@ -370,18 +434,31 @@ class CrudMixin:
         *,
         by: str | None = None,
         new_transaction: bool = False,
+        lock: bool = False,
+        lock_timeout: float | None = None,
         skip_hooks: bool = False,
         skip_before_delete: bool = False,
         skip_after_delete: bool = False,
         skip_after_commit: bool = False,
         skip_on_rollback: bool = False,
     ) -> None:
-        """skip_hooks/skip_<event> — see save()'s own docstring for the
+        """lock/lock_timeout — same as save()'s own (see its docstring): lock=True
+        takes the row's Postgres lock before any hook runs and keeps it until
+        this delete commits or rolls back, so a delete never races a save()
+        that is changing the same row — it waits (up to lock_timeout seconds,
+        default the relay_lock_timeout_seconds setting) and its hooks' ctx.old
+        is the row as that save left it; running out of time is a 409
+        `row_locked` and nothing is deleted. If that other writer deleted the
+        row meanwhile there is nothing left to lock, and this call behaves
+        exactly as an unlocked delete of a missing row always did.
+
+        skip_hooks/skip_<event> — see save()'s own docstring for the
         full reasoning; same scoped-to-this-call, opt-in-only semantics,
         just against this method's own before_delete/after_delete/
         after_commit/on_rollback events (delete() never fires validate/
         before_save/after_save at all, so there's no skip flag for them
         here)."""
+        row_lock_timeout = self._resolve_row_lock("delete", lock, lock_timeout)
         skip = _resolve_skip_events(
             skip_hooks,
             before_delete=skip_before_delete,
@@ -401,6 +478,9 @@ class CrudMixin:
                     try:
                         async with self._transaction_or_dry_run(conn, dry_run):
                             ctx.conn = conn
+                            if row_lock_timeout is not None:
+                                # Before ctx.old is read — see save()'s _update.
+                                await self._lock_rows(conn, table, [id], row_lock_timeout)
                             if self._has_hooks(table, PRECOMMIT_EVENTS | POSTCOMMIT_EVENTS):
                                 # pgdb.get() already returns a plain dict (or None)
                                 ctx.old = await self._psqldb.get(table, id, conn=conn)
@@ -528,6 +608,8 @@ class CrudMixin:
         by: str | None = None,
         limit: int | None = None,
         new_transaction: bool = False,
+        lock: bool = False,
+        lock_timeout: float | None = None,
         skip_hooks: bool = False,
         skip_validate: bool = False,
         skip_before_save: bool = False,
@@ -558,6 +640,19 @@ class CrudMixin:
         save(). An explicit `id` on a row still always means update for
         that row regardless of allow_insert, same as save().
 
+        lock/lock_timeout — same meaning as save()'s own (see its docstring),
+        applied to EVERY row the batch will update, including every row a
+        match_on fan-out reached: they are all locked together, in id order
+        (so two overlapping batches can't deadlock each other), before any
+        hook runs and before the old rows are read, and kept until the batch
+        commits or rolls back. One wait limit covers the whole lock step, not
+        each row. If any row can't be had in time the WHOLE batch fails with
+        a 409 `row_locked` and nothing is written — the same all-or-nothing
+        contract as everything else here. Rows the batch inserts have nothing
+        to lock. The match_on lookup itself still runs before the lock, so a
+        row another writer changed in between the lookup and the lock is
+        locked by its id, not re-matched.
+
         Known simplification, not an oversight: unlike save(), this does
         NOT take a per-key arc.relay.lock() around match_on resolution —
         it's meant for bulk/import-style work, already inside one shared
@@ -576,6 +671,7 @@ class CrudMixin:
                 "save_many(): allow_insert and allow_update cannot both be False — "
                 "at least one must stay True for this call to ever succeed."
             )
+        row_lock_timeout = self._resolve_row_lock("save_many", lock, lock_timeout)
         skip = _resolve_skip_events(
             skip_hooks,
             validate=skip_validate,
@@ -725,6 +821,17 @@ class CrudMixin:
                                     f"matched an existing row) — refusing the whole batch."
                                 )
 
+                            if row_lock_timeout is not None:
+                                # Every row this batch will update, locked in one
+                                # id-ordered statement, before anything below
+                                # reads an old row or runs a hook.
+                                await self._lock_rows(
+                                    conn,
+                                    table,
+                                    [rid for kind, rid, _data in resolved if kind == "update"],
+                                    row_lock_timeout,
+                                )
+
                             for kind, _rid, data in resolved:
                                 if kind == "insert":
                                     ctx = HookContext(table=table, old=None, payload=dict(data))
@@ -804,14 +911,25 @@ class CrudMixin:
         *,
         by: str | None = None,
         new_transaction: bool = False,
+        lock: bool = False,
+        lock_timeout: float | None = None,
         skip_hooks: bool = False,
         skip_before_delete: bool = False,
         skip_after_delete: bool = False,
         skip_after_commit: bool = False,
         skip_on_rollback: bool = False,
     ) -> None:
-        """skip_hooks/skip_<event> — see save()'s own docstring; applies
+        """lock/lock_timeout — same meaning as save()'s own (see its
+        docstring) and as save_many()'s: every row in `ids` is locked together,
+        in id order (so overlapping batches can't deadlock each other), before
+        any hook runs and before the old rows are read, and kept until the
+        batch commits or rolls back. One wait limit covers the whole lock step.
+        If any row can't be had in time the WHOLE batch fails with a 409
+        `row_locked` and nothing is deleted. An id with no row locks nothing.
+
+        skip_hooks/skip_<event> — see save()'s own docstring; applies
         uniformly across the whole batch, same as save_many()."""
+        row_lock_timeout = self._resolve_row_lock("delete_many", lock, lock_timeout)
         skip = _resolve_skip_events(
             skip_hooks,
             before_delete=skip_before_delete,
@@ -833,6 +951,9 @@ class CrudMixin:
                 async with self._write_transaction(new_transaction=new_transaction) as conn:
                     try:
                         async with self._transaction_or_dry_run(conn, dry_run):
+                            if row_lock_timeout is not None:
+                                # Before the old rows are read — see save_many().
+                                await self._lock_rows(conn, table, list(ids), row_lock_timeout)
                             if need_old:
                                 old_rows = await self._psqldb.get_many(table, ids, conn=conn)
                                 # pgdb.get_many() already returns plain dicts

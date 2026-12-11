@@ -154,6 +154,55 @@ never turn a not-found id into an insert; they only gate the two branches
 that were already capable of inserting (`match_on` with no match, and
 plain no-id-no-`match_on`).
 
+**Locking the row while you change it — `lock` / `lock_timeout`
+(default `lock=False` — nothing changes unless you ask):**
+
+When two requests change the same row at nearly the same moment, the
+second one's hooks can read the row *before* the first one has finished,
+and then overwrite its work. `lock=True` closes that: relay takes
+Postgres's own row lock (`SELECT ... FOR UPDATE`) at the very start of the
+write — before any hook runs — and holds it until that write commits or
+rolls back.
+
+| Call                                   | What a second writer experiences                       |
+|-----------------------------------------|---------------------------------------------------------|
+| `save(..., lock=True)`                   | Waits for the first writer to finish, up to `relay_lock_timeout_seconds` (5 by default), then works on the row as the first writer left it — its hooks' `ctx.old` is the fresh row. |
+| `save(..., lock=True, lock_timeout=2)`   | Same, but waits at most 2 seconds. |
+| `save(..., lock=True, lock_timeout=0)`   | Does not wait at all: if the row is taken, fails at once. |
+
+```python
+try:
+    await arc.relay.save("document", {"id": doc_id, "status": "Approved"}, lock=True)
+except arc.relay.RelayError as e:
+    if e.code == "row_locked":      # status 409 — nothing was written
+        ...                          # "someone else is editing this document, try again"
+```
+
+Running out of time, or being refused with `lock_timeout=0`, raises
+`RelayError(status=409, code="row_locked")`. Over HTTP that is a normal 409
+response. If Postgres breaks a deadlock against this write it is a 409 with
+`code="deadlock"`. Both mean *nothing was written and trying again is
+safe.*
+
+Things worth knowing:
+- **It locks the row being updated.** An insert has no row yet, so
+  `lock=True` does nothing for it (for "don't create a duplicate" use
+  `match_on` with a unique field, §2.1). Rows your hooks touch are not
+  locked unless their own `save()` also passes `lock=True`.
+- **A nested `save(lock=True)` on a row the outer write already locked
+  never waits** — it is the same transaction. A write started with
+  `new_transaction=True` is a different connection, so it *does* wait on
+  the outer write's lock; with the timeout that shows up as a 409 instead
+  of a hang.
+- **It lasts exactly as long as the write.** There is no "release" call:
+  commit or rollback (or the process dying) frees it. Keep slow work — an
+  external API call, say — out of the hooks of a write that holds a lock,
+  because every other writer is waiting on it.
+- `lock_timeout` only means something together with `lock=True`, and
+  cannot be negative; both are a `QueryError` otherwise.
+- `save_many()`, `delete()` and `delete_many()` take the same two options —
+  see §2.2 to §2.4.
+
 **Extra options:**
 - `by="someone@x.com"` — recorded as the row's `created_by`/`updated_by`.
 - `new_transaction=True` — run this write independently of whatever
@@ -177,6 +226,17 @@ await arc.relay.delete("employee", employee_id, by="admin@x.com")
 Same `skip_hooks`/`skip_before_delete`/`skip_after_delete`/
 `skip_after_commit`/`skip_on_rollback`/`new_transaction` options as `save()`
 — see §4.6.
+
+**`lock=True` / `lock_timeout=...`** work exactly as on `save()` (§2.1): the
+row is locked before any hook runs, so a delete never races a save that is
+changing the same row — it waits (up to `relay_lock_timeout_seconds`, 5 by
+default), its `before_delete` hook sees the row as that save left it, and
+running out of time is a 409 `row_locked` with nothing deleted.
+
+```python
+await arc.relay.delete("document", doc_id, lock=True)              # wait up to 5s
+await arc.relay.delete("document", doc_id, lock=True, lock_timeout=0)   # fail at once if taken
+```
 
 ### 2.3 `await arc.relay.save_many(table, rows, ...)`
 
@@ -224,6 +284,22 @@ await arc.relay.save_many(
 )
 ```
 
+**`lock=True` / `lock_timeout=...` here too** (§2.1 explains the idea):
+every row the batch will UPDATE — including every row a `match_on` fan-out
+reached — is locked together, before any hook runs and before the old rows
+are read, and stays locked until the batch commits or rolls back. The
+locks are taken in id order in one statement, so two overlapping batches
+can never deadlock each other, and ONE wait limit covers the whole lock
+step (not each row). If any row can't be had in time, the **whole batch**
+fails with a 409 `row_locked` and nothing is written, the same
+all-or-nothing contract as everything else here. Rows the batch inserts
+have nothing to lock.
+
+```python
+await arc.relay.save_many("employee", rows, lock=True)                   # wait up to 5s for the lot
+await arc.relay.save_many("employee", rows, lock=True, lock_timeout=0)   # any row taken -> 409 at once
+```
+
 ### 2.4 `await arc.relay.delete_many(table, ids, ...)`
 
 **What it does:** The bulk version of `delete()` — same one-shared-
@@ -231,6 +307,18 @@ transaction, hooks-fire-per-row shape as `save_many()`.
 
 ```python
 await arc.relay.delete_many("employee", [id1, id2, id3])
+```
+
+**`lock=True` / `lock_timeout=...`** work as on `save_many()` (§2.3): every
+row in `ids` is locked together, in id order, before any hook runs and
+before the old rows are read, and stays locked until the batch commits or
+rolls back. One wait limit covers the whole lock step. If any row can't be
+had in time the **whole batch** fails with a 409 `row_locked` and nothing is
+deleted. An id with no row locks nothing.
+
+```python
+await arc.relay.delete_many("employee", [id1, id2, id3], lock=True)                  # wait up to 5s for the lot
+await arc.relay.delete_many("employee", [id1, id2, id3], lock=True, lock_timeout=0)  # any row taken -> 409 at once
 ```
 
 ### 2.5 `await arc.relay.get(table, key, fields)`
@@ -1154,6 +1242,7 @@ plain `INFO` for dispatch.
 |-------------------------------|---------|---------------------|
 | `relay_list_default_limit`    | 20      | Row cap for `list()`/`list_page()` when you don't pass `limit` |
 | `relay_list_max_limit`        | 1000    | Hard ceiling on any explicit `limit` you DO pass |
+| `relay_lock_timeout_seconds`  | 5.0     | How long `save(lock=True)` waits for a row another write holds before failing with a 409 `row_locked` (0 = never wait; a call's own `lock_timeout` overrides it) |
 | `job_log_retention_days`      | 60      | How long `_job_log` rows are kept before pruning |
 
 Change any of these with `arc settings set <key> <value>`.
@@ -1255,7 +1344,10 @@ anything externally visible (email, webhook, another system).
 want it schedulable or resolvable by name across processes.
 
 **"I need to make sure two requests don't race each other."** →
-`async with arc.relay.lock(name):`.
+`async with arc.relay.lock(name):`, or — when what must not race is *changing
+one row* — `arc.relay.save(table, data, lock=True)` (§2.1), which uses
+Postgres's own row lock and so also works across worker processes without
+`redix`.
 
 **"I need a bulk import that skips side effects."** →
 `arc.relay.save_many(table, rows, skip_hooks=True)`.
@@ -1322,6 +1414,7 @@ want it schedulable or resolvable by name across processes.
 | Reject a write with a clear reason                              | `arc.relay.throw(message, status=400, code=...)`     |
 | Skip hooks for one call                                          | `skip_hooks=True` (or `skip_<event>=True`)           |
 | Block insert or update in `save()`/`save_many()`                  | `allow_insert=False` / `allow_update=False`          |
+| Stop two writers changing the same row at once                      | `save/save_many/delete/delete_many(..., lock=True, lock_timeout=...)` |
 | Make a function callable / HTTP-reachable                        | `@arc.relay.whitelist(methods=..., roles=..., path=...)` |
 | Call a whitelisted function directly, in-process                   | `await arc.relay.call(name, **kwargs)`               |
 | List every whitelisted function                                    | `arc.relay.whitelisted()`                             |

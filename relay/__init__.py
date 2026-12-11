@@ -96,7 +96,7 @@ from .shapes import _DryRunRollback as _DryRunRollback
 from .shapes import _old_doc as _old_doc
 from .shapes import _postwrite_doc as _postwrite_doc
 from .shapes import _precommit_doc as _precommit_doc
-from .transactions import TransactionsMixin
+from .transactions import DEFAULT_LOCK_TIMEOUT, RELAY_LOCK_TIMEOUT_KEY, TransactionsMixin
 from .whitelisting import ALL_METHODS as ALL_METHODS
 from .whitelisting import WhitelistingMixin
 
@@ -157,12 +157,16 @@ class RelayProvider(
         *,
         list_default_limit: int = DEFAULT_LIST_LIMIT,
         list_max_limit: int = MAX_LIST_LIMIT,
+        lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
     ) -> None:
         self._kernel = kernel
         self._psqldb = kernel.get("pgdb")
         self._redix = kernel.get("redix") if kernel.has("redix") else None
         self._list_default_limit = list_default_limit
         self._list_max_limit = list_max_limit
+        # How long save(lock=True) waits for a row someone else holds, when the
+        # caller gives no lock_timeout (setting relay_lock_timeout_seconds).
+        self._lock_timeout = lock_timeout
         self._hooks: dict[tuple[str, str], list[HookFn]] = {}
         # (table, event, fn, plugin) in registration order: what `hooks()` reports. `_hooks` stays the dispatch
         # table; this only remembers which plugin each hook came from.
@@ -463,8 +467,29 @@ def register(kernel: Any) -> None:
             f"the configured maximum. Lower the default or raise the max."
         )
 
+    # save(..., lock=True)'s default wait for a row another write holds. Plain
+    # setting, not secret. 0 is allowed and means "never wait": every
+    # lock=True save that finds its row taken fails at once.
+    kernel.settings.declare(
+        RELAY_LOCK_TIMEOUT_KEY,
+        type=float,
+        default=DEFAULT_LOCK_TIMEOUT,
+        doc="How many seconds a save that asks for a row lock waits for another write to finish with that row "
+        "before giving up with a 'row is locked' error (default 5). 0 means do not wait at all. A caller can pass "
+        "its own `lock_timeout` for one save.",
+    )
+    lock_timeout = kernel.settings.get(RELAY_LOCK_TIMEOUT_KEY)
+    if lock_timeout < 0:
+        raise RuntimeError(
+            f"'{RELAY_LOCK_TIMEOUT_KEY}' is {lock_timeout}; it cannot be negative "
+            f"(use 0 for 'never wait')."
+        )
+
     provider = RelayProvider(
-        kernel, list_default_limit=list_default_limit, list_max_limit=list_max_limit
+        kernel,
+        list_default_limit=list_default_limit,
+        list_max_limit=list_max_limit,
+        lock_timeout=lock_timeout,
     )
     if not kernel.has("redix"):
         kernel.advise(
