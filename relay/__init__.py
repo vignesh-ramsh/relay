@@ -424,6 +424,15 @@ def register(kernel: Any) -> None:
     )
 
     kernel.settings.declare(
+        "relay_job_timeout_seconds",
+        type=int,
+        default=1800,
+        doc="The longest a background job may run, in seconds, when no queue worker is installed to run it. A job "
+        "that goes over is stopped and recorded as failed, so one stuck on something outside ARC cannot hold its "
+        "database connection forever. If not set, 1800 (30 minutes). 0 means no limit.",
+    )
+
+    kernel.settings.declare(
         _maintenance.TRASH_RETENTION_KEY,
         type=int,
         default=_maintenance.DEFAULT_TRASH_RETENTION_DAYS,
@@ -449,6 +458,7 @@ def register(kernel: Any) -> None:
         default=DEFAULT_LIST_LIMIT,
         doc="How many rows a list read returns when the caller does not ask for a number (default 20). A caller "
         "can pass `limit=None` to read without a limit.",
+        applies="restart",
     )
     kernel.settings.declare(
         RELAY_LIST_MAX_LIMIT_KEY,
@@ -456,6 +466,7 @@ def register(kernel: Any) -> None:
         default=MAX_LIST_LIMIT,
         doc="The biggest number of rows any list read may ask for (default 1000). Asking for more is refused with "
         "a clear error, never silently cut short.",
+        applies="restart",
     )
     list_default_limit = kernel.settings.get(RELAY_LIST_DEFAULT_LIMIT_KEY)
     list_max_limit = kernel.settings.get(RELAY_LIST_MAX_LIMIT_KEY)
@@ -477,6 +488,7 @@ def register(kernel: Any) -> None:
         doc="How many seconds a save that asks for a row lock waits for another write to finish with that row "
         "before giving up with a 'row is locked' error (default 5). 0 means do not wait at all. A caller can pass "
         "its own `lock_timeout` for one save.",
+        applies="restart",
     )
     lock_timeout = kernel.settings.get(RELAY_LOCK_TIMEOUT_KEY)
     if lock_timeout < 0:

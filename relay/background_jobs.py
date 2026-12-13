@@ -49,6 +49,11 @@ from .ambient import _active_conn, _active_stream, _dry_run, _postcommit_queue, 
 # poller. The lease is the crash-recovery signal now; the heartbeat is
 # what keeps a merely-slow job from ever tripping it.
 _JOB_LEASE_SECONDS = 60
+# A job that runs longer than this is cancelled and recorded as failed. Without it a job stuck on
+# something external (a web call that never answers, a lock nobody releases) keeps its database
+# connection for as long as the process lives, and a handful of them empty the pool.
+JOB_TIMEOUT_KEY = "relay_job_timeout_seconds"
+DEFAULT_JOB_TIMEOUT_SECONDS = 1800
 # How often the heartbeat renews a still-running claim — a third of the
 # lease, the same margin redix's own _RenewingLock uses (its docstring:
 # "enough headroom that one slow/dropped renewal doesn't cost the lock
@@ -124,6 +129,35 @@ class BackgroundJobsMixin:
     _loading_plugin: str | None
     _worker_id: str
     _reap_task: asyncio.Task | None
+
+    def _job_timeout_seconds(self) -> float | None:
+        """`relay_job_timeout_seconds`, or None for no limit. An unusable value falls back to the
+        default: the job runner must keep working whatever someone typed into settings."""
+        try:
+            value = float(self._kernel.settings.get(JOB_TIMEOUT_KEY))
+        except (TypeError, ValueError, KeyError):
+            value = float(DEFAULT_JOB_TIMEOUT_SECONDS)
+        if value < 0:
+            value = float(DEFAULT_JOB_TIMEOUT_SECONDS)
+        return value or None
+
+    async def _run_with_job_deadline(self, call: Callable[[], Awaitable[Any]]) -> Any:
+        """Runs `call()` under the job time limit. On expiry the job is cancelled (so every
+        `async with arc.pgdb.acquire()` inside it gives its connection back) and TimeoutError is
+        raised with a message that says why, for the _job_log row."""
+        limit = self._job_timeout_seconds()
+        if limit is None:
+            return await call()
+        deadline = asyncio.timeout(limit)
+        try:
+            async with deadline:
+                return await call()
+        except TimeoutError:
+            if not deadline.expired():
+                raise  # the job's own timeout, not ours
+            raise TimeoutError(
+                f"job ran longer than {JOB_TIMEOUT_KEY} ({limit:g}s) and was cancelled"
+            ) from None
 
     def _track_task(self, task: asyncio.Task) -> asyncio.Task:
         self._background_tasks.add(task)
@@ -248,7 +282,7 @@ class BackgroundJobsMixin:
                 self._loading_plugin = None
 
     def task(
-        self, *, queue: str = "default", cron: str | None = None
+        self, *, queue: str = "default", cron: str | None = None, timeout: float | None = None
     ) -> Callable[[Callable[..., Awaitable[Any]]], Any]:
         """`@arc.relay.task(queue="default")` — a durable, on-demand job
         when `lineup` is installed (real Redis-backed dispatch, docs/
@@ -268,7 +302,7 @@ class BackgroundJobsMixin:
 
         def decorator(fn: Callable[..., Awaitable[Any]]) -> Any:
             if self._kernel.has("lineup"):
-                return self._kernel.get("lineup").task(queue=queue, cron=cron)(fn)
+                return self._kernel.get("lineup").task(queue=queue, cron=cron, timeout=timeout)(fn)
             if cron is not None:
                 plugin = self._loading_plugin or self._kernel.current_plugin() or "<direct>"
                 self._kernel.advise(
@@ -532,7 +566,7 @@ class BackgroundJobsMixin:
             self._detach_request_scoped_state()
             status, error = "success", None
             try:
-                return await fn(*args, **kwargs)
+                return await self._run_with_job_deadline(lambda: fn(*args, **kwargs))
             except Exception as exc:
                 status, error = "failed", f"{type(exc).__name__}: {exc}"
                 raise
@@ -638,7 +672,7 @@ class BackgroundJobsMixin:
                 f"running in-process without a durable record instead",
                 level="error",
             )
-            return await fn(*args, **kwargs)
+            return await self._run_with_job_deadline(lambda: fn(*args, **kwargs))
 
         claimed = await self._claim_job_log_row(inserted["id"])
         if claimed is None:
@@ -773,7 +807,7 @@ class BackgroundJobsMixin:
             target: Any = module
             for part in qualname.split("."):
                 target = getattr(target, part)
-            return await target(*args, **kwargs)
+            return await self._run_with_job_deadline(lambda: target(*args, **kwargs))
         except Exception as exc:
             status, error = "failed", f"{type(exc).__name__}: {exc}"
             raise
@@ -804,7 +838,7 @@ class BackgroundJobsMixin:
             except Exception as log_exc:  # noqa: BLE001 - must not mask the job's own outcome
                 self.log(f"failed to write finished _job_log row {row_id}: {log_exc}", level="error")
 
-    async def _reap_stale_jobs(self, limit: int = 10) -> int:
+    async def _reap_stale_jobs(self, limit: int | None = None) -> int:
         """Claims relay-fallback jobs (`executor='relay'`) abandoned by a
         dead process — either stuck 'Queued' because the enqueuing process
         crashed before its own self-claim ever ran, or stuck 'Running'
@@ -837,6 +871,11 @@ class BackgroundJobsMixin:
         clock (already ticking since ITS claim UPDATE above) burned down
         while rows 1..N-1 ran first, shrinking its real runway before its
         own heartbeat could even start."""
+        if limit is None:
+            pool_size = getattr(getattr(arc, "pgdb", None), "max_size", None)
+            # The pass waits for every job it takes, and each may hold a connection: a batch as
+            # big as the pool would leave a web server none for its requests.
+            limit = max(1, min(10, pool_size // 4)) if pool_size else 10
         started_at = arc.tz.utcnow()
         lease_until = arc.tz.add(seconds=_JOB_LEASE_SECONDS, base=started_at)
         claim_token = uuid.uuid4().hex
