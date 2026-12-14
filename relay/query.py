@@ -133,7 +133,14 @@ def _field_sql_type(table: str, field: Field, ref_columns: RefColumns) -> str:
     """The field's REAL physical SQL type — field.sql_type() alone is wrong
     for a REFERENCE field with a non-default target_field (it always
     returns "UUID"; see Field.target_field's docstring in pgdb.fields).
-    Same helper shape as the fix already applied to pgdb's update_many."""
+    Same helper shape as the fix already applied to pgdb's update_many.
+
+    REFERENCE_PK (every table's `id`) and REFERENCE_UUID (a child table's `parent`) are pgdb's
+    sentinel types for the system columns: both are plain UUID columns, but they have no entry in
+    pgdb's SQL-type table, so field.sql_type() raises KeyError for them (a 500 on any `in` /
+    `not_in` filter over `id` or `parent`)."""
+    if field.type in ("REFERENCE_PK", "REFERENCE_UUID"):
+        return "UUID"
     if field.type == "REFERENCE":
         return ref_columns[(table, field.name)].sql_type
     return field.sql_type()
