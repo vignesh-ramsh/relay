@@ -361,9 +361,13 @@ class CallContext:
     user: str | None = None  # the acting user's EMAIL — same value pgdb's
     # created_by/updated_by audit columns store (never a UUID)
     roles: tuple[str, ...] = ()
+    # Who to record when there is no signed-in `user`: `cli:<os user>@<host>` for a command run from a
+    # terminal, `cron:<task>` for a scheduled job. Only ever decides created_by / updated_by; it never
+    # stands in for `user`, so nothing treats it as a signed-in identity.
+    actor: str | None = None
 
     def is_empty(self) -> bool:
-        return self.request_id is None and self.user is None and not self.roles
+        return self.request_id is None and self.user is None and not self.roles and self.actor is None
 
 
 _EMPTY_CALL_CONTEXT = CallContext()

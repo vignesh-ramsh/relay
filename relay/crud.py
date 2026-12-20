@@ -248,7 +248,6 @@ class CrudMixin:
         match_on: list[str] | None = None,
         allow_insert: bool = True,
         allow_update: bool = True,
-        by: str | None = None,
         new_transaction: bool = False,
         lock: bool = False,
         lock_timeout: float | None = None,
@@ -346,6 +345,7 @@ class CrudMixin:
         existing `ctx.old`/`doc.is_new` contract — left as a documented,
         separate future increment, not silently attempted here.
         """
+        by = self.actor()
         if not allow_insert and not allow_update:
             raise query.QueryError(
                 "save(): allow_insert and allow_update cannot both be False — "
@@ -432,7 +432,6 @@ class CrudMixin:
         table: str,
         id: UUID,
         *,
-        by: str | None = None,
         new_transaction: bool = False,
         lock: bool = False,
         lock_timeout: float | None = None,
@@ -458,6 +457,7 @@ class CrudMixin:
         after_commit/on_rollback events (delete() never fires validate/
         before_save/after_save at all, so there's no skip flag for them
         here)."""
+        by = self.actor()
         row_lock_timeout = self._resolve_row_lock("delete", lock, lock_timeout)
         skip = _resolve_skip_events(
             skip_hooks,
@@ -605,7 +605,6 @@ class CrudMixin:
         match_on: list[str] | None = None,
         allow_insert: bool = True,
         allow_update: bool = True,
-        by: str | None = None,
         limit: int | None = None,
         new_transaction: bool = False,
         lock: bool = False,
@@ -666,6 +665,7 @@ class CrudMixin:
         (one skip decision per call, not per row) — exactly what a bulk
         import wants.
         """
+        by = self.actor()
         if not allow_insert and not allow_update:
             raise query.QueryError(
                 "save_many(): allow_insert and allow_update cannot both be False — "
@@ -909,7 +909,6 @@ class CrudMixin:
         table: str,
         ids: list[UUID],
         *,
-        by: str | None = None,
         new_transaction: bool = False,
         lock: bool = False,
         lock_timeout: float | None = None,
@@ -929,6 +928,7 @@ class CrudMixin:
 
         skip_hooks/skip_<event> — see save()'s own docstring; applies
         uniformly across the whole batch, same as save_many()."""
+        by = self.actor()
         row_lock_timeout = self._resolve_row_lock("delete_many", lock, lock_timeout)
         skip = _resolve_skip_events(
             skip_hooks,

@@ -36,7 +36,15 @@ from typing import Any, Awaitable, Callable
 
 import arc
 
-from .ambient import _active_conn, _active_stream, _dry_run, _postcommit_queue, _postcommit_waiters
+from .ambient import (
+    _active_conn,
+    _active_stream,
+    _call_context,
+    _dry_run,
+    _postcommit_queue,
+    _postcommit_waiters,
+)
+from .shapes import CallContext
 
 # How long a claim on a _job_log row is honored before another poller (this
 # process's own reaper, or another process's) treats it as abandoned and
@@ -562,6 +570,7 @@ class BackgroundJobsMixin:
         # alone, so reading it inside would work too, but capturing it at
         # the call site keeps the log row correct even if that ever changes.
         call_ctx = self.context()
+        actor = self.actor()
         durable_ref = _durable_job_reference(fn)
         durable_eligible = (
             durable_ref is not None and _json_safe(list(args)) and _json_safe(kwargs)
@@ -584,7 +593,7 @@ class BackgroundJobsMixin:
                         return None
                 self._detach_request_scoped_state()
                 return await self._dispatch_durable_fallback(
-                    fn, args, kwargs, payload=payload, queue=queue, call_ctx=call_ctx
+                    fn, args, kwargs, payload=payload, queue=queue, call_ctx=call_ctx, actor=actor
                 )
 
             task = self._start_gated(_run_durable(), waiters if gate is not None else None)
@@ -643,7 +652,7 @@ class BackgroundJobsMixin:
                             # the task boundary. Both NULL for a job with no
                             # originating request (a CLI run, a test).
                             "request_id": call_ctx.request_id,
-                            "triggered_by": call_ctx.user,
+                            "triggered_by": actor,
                         },
                     )
                 except Exception as log_exc:
@@ -676,6 +685,7 @@ class BackgroundJobsMixin:
         payload: dict,
         queue: str,
         call_ctx: Any,
+        actor: str | None,
     ) -> Any:
         """Writes the Queued+payload row first — durable, reconstructable
         by ANY process from the row alone, not just this one — then
@@ -710,7 +720,7 @@ class BackgroundJobsMixin:
                     "payload": payload,
                     "queued_at": queued_at,
                     "request_id": call_ctx.request_id,
-                    "triggered_by": call_ctx.user,
+                    "triggered_by": actor,
                 },
             )
         except Exception as exc:  # noqa: BLE001 - a logging-table outage must not lose the job
@@ -949,6 +959,11 @@ class BackgroundJobsMixin:
             )
 
         async def _run_and_log(row: Any) -> None:
+            # Re-run as whoever queued it: what the job writes is recorded as that person (or CLI user), not as
+            # nobody. Each row runs in its own task, so this binding stays with that one job.
+            payload = row["payload"] or {}
+            actor = row["triggered_by"] or f"job:{payload.get('module')}.{payload.get('qualname')}"
+            _call_context.set(CallContext(request_id=row["request_id"], actor=actor))
             try:
                 await self._run_claimed_job_log_row(row)
             except Exception as exc:  # noqa: BLE001 - already recorded on the row; keep reaping

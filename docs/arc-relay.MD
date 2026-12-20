@@ -213,8 +213,10 @@ Things worth knowing:
 - `save_many()`, `delete()` and `delete_many()` take the same two options —
   see §2.2 to §2.4.
 
+**Who is recorded:** relay fills in `created_by`/`updated_by` itself — see
+§9.3. There is no `by=` option; passing one is a `TypeError`.
+
 **Extra options:**
-- `by="someone@x.com"` — recorded as the row's `created_by`/`updated_by`.
 - `new_transaction=True` — run this write independently of whatever
   transaction might currently be open around the calling code (see §4.7).
 - `skip_hooks=True` (or the individual `skip_validate` / `skip_before_save`
@@ -229,8 +231,7 @@ own concern, not something relay decides).
 **When to use it:** Deleting a single row.
 
 ```python
-await arc.relay.delete("employee", employee_id)
-await arc.relay.delete("employee", employee_id, by="admin@x.com")
+await arc.relay.delete("employee", employee_id)   # deleted_by: whoever is acting (§9.3)
 ```
 
 Same `skip_hooks`/`skip_before_delete`/`skip_after_delete`/
@@ -1335,6 +1336,38 @@ and `lineup` use them internally so a job enqueued via `arc.relay.enqueue`
 is still traceable back to its originating request even once it's running
 in a totally different process.
 
+### 9.3 `arc.relay.actor()` — who every write is recorded as
+
+**What it does:** Returns who is acting right now. `save()`, `delete()`,
+`save_many()` and `delete_many()` always record this as `created_by` /
+`updated_by` (and a delete's `deleted_by`); a caller cannot pass anyone
+else — there is no `by=` parameter. The first of these that applies:
+
+| Situation                                              | Recorded as                         |
+|--------------------------------------------------------|-------------------------------------|
+| A web request by a signed-in user                      | their e-mail                        |
+| A background job                                       | whoever queued it (as below), carried to the worker — also when the job is re-run after a crash |
+| A job fired by a `cron` schedule                       | `cron:<task>`                       |
+| A job that arrived with nobody named                   | `job:<task>`                        |
+| A web request with nobody signed in (login, signup)    | `guest`                             |
+| Any `arc ...` command: a plugin's CLI, routines, `arc pgdb migrate` | `cli:<os user>@<host>`, e.g. `cli:vignesh@build-01` |
+| Nothing known (a bare script, a test)                  | `None`                              |
+
+`context().user` is unchanged: it is still only the signed-in user's e-mail
+(or `None`) — the CLI, cron and guest names never appear there, so nothing
+mistakes them for a signed-in identity.
+
+Code that writes `created_by`/`updated_by` with raw SQL should use it too:
+
+```python
+await arc.relay.sql(
+    'UPDATE "_sessions" SET revoked_at = now(), updated_by = $1 WHERE "user" = $2',
+    arc.relay.actor(), user_id,
+)
+```
+
+Settings changed from the CLI record the same `cli:<os user>@<host>`.
+
 ---
 
 ## 10. Cache and Locking
@@ -1645,12 +1678,20 @@ Postgres's own row lock and so also works across worker processes without
 | Cache a value                                                          | `await arc.relay.cache_set/get/delete(key, ...)`     |
 | Prevent two callers from racing                                        | `async with arc.relay.lock(name):`                   |
 | Know who's calling, right now                                          | `arc.relay.context()`                                |
+| Who a write is recorded as, right now                                  | `arc.relay.actor()`                                  |
 | Log a message                                                            | `arc.relay.log(message, level=...)`                  |
 | Health report                                                            | `await arc.relay.health()`                           |
 
 ---
 
 ## 17. Recent Security & Correctness Fixes
+
+- **relay records who did every write itself; `by=` is gone** (§9.3). A
+  write that forgot `by=` used to record nobody — and an update then kept
+  the *previous* editor's name, so the audit trail credited them with the
+  change. Every CLI path (authn commands, routines) now records
+  `cli:<os user>@<host>`, a re-run abandoned job keeps who queued it, and
+  scheduled jobs record `cron:<task>`. Applies to writes made from now on.
 
 - **A Struct payload parameter beside any non-injected parameter is now
   refused at registration** (§5.2). Before, the other parameter silently

@@ -45,11 +45,13 @@ from pathlib import Path
 from typing import Any
 
 import arc  # safe at module level — same pattern gateway/request.py already uses;
+from arc.settings import process_actor
 
 # arc.codec is stateless and needs no active kernel to be imported
 from . import _maintenance, query
 from ._maintenance import DEFAULT_RETENTION_DAYS as _JOB_LOG_RETENTION_DEFAULT_DAYS
 from .ambient import (
+    _CTX_LABEL_ACTOR,
     _CTX_LABEL_REQUEST_ID,
     _CTX_LABEL_ROLES,
     _CTX_LABEL_USER,
@@ -219,6 +221,22 @@ class RelayProvider(
         than the live identity object."""
         return _call_context.get()
 
+    def actor(self) -> str | None:
+        """Who to record as created_by / updated_by for a write made right now. save()/delete() and their
+        bulk forms always use this; there is no way to pass a different one. Code that writes those
+        columns with raw SQL should use it too. In order: the signed-in user's e-mail; the context's own
+        actor (`cron:<task>`, `job:<task>`, or the CLI user a job was queued by); `guest` for a web
+        request with nobody signed in; whoever this process runs for (`cli:<os user>@<host>` under the
+        `arc` CLI). None only when nothing at all is known (a bare script or a test)."""
+        ctx = _call_context.get()
+        if ctx.user:
+            return ctx.user
+        if ctx.actor:
+            return ctx.actor
+        if ctx.request_id is not None:
+            return "guest"
+        return process_actor()
+
     def context_labels(self) -> dict[str, str]:
         """Encode the CURRENT CallContext as flat string labels, for a
         durable queue that has to carry it to another PROCESS (see
@@ -249,6 +267,10 @@ class RelayProvider(
             labels[_CTX_LABEL_USER] = ctx.user
         if ctx.roles:
             labels[_CTX_LABEL_ROLES] = arc.codec.encode(list(ctx.roles)).decode()
+        # A job queued with no signed-in user still records who queued it (a CLI user, a cron task, a guest).
+        actor = None if ctx.user else self.actor()
+        if actor is not None:
+            labels[_CTX_LABEL_ACTOR] = actor
         # Trace continuation is a separate concern from CallContext (arc.
         # tracing owns its own wire format, same "relay just delegates,
         # doesn't need to know what's inside" posture as everything else
@@ -292,6 +314,7 @@ class RelayProvider(
             request_id=labels.get(_CTX_LABEL_REQUEST_ID),
             user=labels.get(_CTX_LABEL_USER),
             roles=roles,
+            actor=labels.get(_CTX_LABEL_ACTOR),
         )
         token = _call_context.set(ctx)
         try:

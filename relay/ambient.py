@@ -131,6 +131,7 @@ _postcommit_waiters: ContextVar[PostcommitWaiters | None] = ContextVar(
 _CTX_LABEL_REQUEST_ID = "arc_ctx_request_id"
 _CTX_LABEL_USER = "arc_ctx_user"
 _CTX_LABEL_ROLES = "arc_ctx_roles"
+_CTX_LABEL_ACTOR = "arc_ctx_actor"
 
 # WHO and WHICH REQUEST the current call belongs to — deliberately plain,
 # immutable, serializable data (never the live authn identity object or
