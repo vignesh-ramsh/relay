@@ -54,6 +54,9 @@ _JOB_LEASE_SECONDS = 60
 # connection for as long as the process lives, and a handful of them empty the pool.
 JOB_TIMEOUT_KEY = "relay_job_timeout_seconds"
 DEFAULT_JOB_TIMEOUT_SECONDS = 1800
+# Set on a function by @arc.relay.task(timeout=...) when no lineup is installed: its own limit, in seconds
+# (0 = none), used instead of relay_job_timeout_seconds when relay runs it.
+_TASK_TIMEOUT_ATTR = "_arc_relay_task_timeout"
 # How often the heartbeat renews a still-running claim — a third of the
 # lease, the same margin redix's own _RenewingLock uses (its docstring:
 # "enough headroom that one slow/dropped renewal doesn't cost the lock
@@ -161,11 +164,18 @@ class BackgroundJobsMixin:
             value = float(DEFAULT_JOB_TIMEOUT_SECONDS)
         return value or None
 
-    async def _run_with_job_deadline(self, call: Callable[[], Awaitable[Any]]) -> Any:
-        """Runs `call()` under the job time limit. On expiry the job is cancelled (so every
+    async def _run_with_job_deadline(
+        self, call: Callable[[], Awaitable[Any]], fn: Any = None
+    ) -> Any:
+        """Runs `call()` under the job time limit: `fn`'s own `@arc.relay.task(timeout=...)` if it
+        declared one, else `relay_job_timeout_seconds`. On expiry the job is cancelled (so every
         `async with arc.pgdb.acquire()` inside it gives its connection back) and TimeoutError is
         raised with a message that says why, for the _job_log row."""
-        limit = self._job_timeout_seconds()
+        own = getattr(fn, _TASK_TIMEOUT_ATTR, None)
+        if own is not None:
+            limit, source = (own or None), "its task timeout="
+        else:
+            limit, source = self._job_timeout_seconds(), JOB_TIMEOUT_KEY
         if limit is None:
             return await call()
         deadline = asyncio.timeout(limit)
@@ -176,7 +186,7 @@ class BackgroundJobsMixin:
             if not deadline.expired():
                 raise  # the job's own timeout, not ours
             raise TimeoutError(
-                f"job ran longer than {JOB_TIMEOUT_KEY} ({limit:g}s) and was cancelled"
+                f"job ran longer than {source} ({limit:g}s) and was cancelled"
             ) from None
 
     def _track_task(self, task: asyncio.Task) -> asyncio.Task:
@@ -331,6 +341,13 @@ class BackgroundJobsMixin:
         def decorator(fn: Callable[..., Awaitable[Any]]) -> Any:
             if self._kernel.has("lineup"):
                 return self._kernel.get("lineup").task(queue=queue, cron=cron, timeout=timeout)(fn)
+            if timeout is not None:
+                if timeout < 0:
+                    raise ValueError(
+                        f"task '{fn.__name__}': timeout must be 0 or more seconds, got {timeout!r}"
+                    )
+                # Read back by _run_with_job_deadline when relay runs this function itself.
+                setattr(fn, _TASK_TIMEOUT_ATTR, float(timeout))
             if cron is not None:
                 plugin = self._loading_plugin or self._kernel.current_plugin() or "<direct>"
                 self._kernel.advise(
@@ -596,7 +613,7 @@ class BackgroundJobsMixin:
             self._detach_request_scoped_state()
             status, error = "success", None
             try:
-                return await self._run_with_job_deadline(lambda: fn(*args, **kwargs))
+                return await self._run_with_job_deadline(lambda: fn(*args, **kwargs), fn)
             except Exception as exc:
                 status, error = "failed", f"{type(exc).__name__}: {exc}"
                 raise
@@ -702,7 +719,7 @@ class BackgroundJobsMixin:
                 f"running in-process without a durable record instead",
                 level="error",
             )
-            return await self._run_with_job_deadline(lambda: fn(*args, **kwargs))
+            return await self._run_with_job_deadline(lambda: fn(*args, **kwargs), fn)
 
         claimed = await self._claim_job_log_row(inserted["id"])
         if claimed is None:
@@ -837,7 +854,7 @@ class BackgroundJobsMixin:
             target: Any = module
             for part in qualname.split("."):
                 target = getattr(target, part)
-            return await self._run_with_job_deadline(lambda: target(*args, **kwargs))
+            return await self._run_with_job_deadline(lambda: target(*args, **kwargs), target)
         except Exception as exc:
             status, error = "failed", f"{type(exc).__name__}: {exc}"
             raise

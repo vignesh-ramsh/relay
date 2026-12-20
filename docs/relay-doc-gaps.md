@@ -6,17 +6,12 @@ resolvers.py, hooks.py, transactions.py, whitelisting.py, background_jobs.py,
 cache_lock.py, ambient.py, shapes.py, cli.py, _maintenance.py, `__init__.py`),
 plus `plugin.toml`, `pyproject.toml` and the test suite.
 
-**Verdict:** the doc is **accurate** — nothing it currently claims
-contradicts the code. Everything below is either an **omission** (real,
-working behavior the doc never mentions), a **small wording gap**, or a
-**genuine code-level issue** worth fixing on its own merits. A separate
-"ARC Relay — Method Guide" artifact was created/updated to already cover
-the real, existing methods found missing below (FieldResolver, `hooks()`,
-`declare_queue()`, `in_write_transaction()`, the extra `whitelist()`
-options, `distinct=`, task `timeout=`, and the three missing settings) —
-this file is the punch list for updating the *source* doc
-(`docs/arc-relay.MD`) itself, plus a few things that don't belong in a
-"how to use it" reference at all (code bugs, CLI gaps, security notes).
+**Verdict:** the doc was **accurate** — nothing it claimed contradicted the
+code; the gaps were omissions and wording. **Status (2026-12-20): every doc
+gap in §1–§4 below has now been written into `arc-relay.MD`**, along with
+two details found while doing so (`list_page(distinct=True)`'s `total`
+ignored `distinct`; `@task(timeout=)` only applied with `lineup` — both since
+fixed, §5c). What remains open is code work (§5), not documentation.
 
 ---
 
@@ -170,6 +165,17 @@ Tests: `tests/test_hang_guards.py` (6 tests; the database one needs `ARC_TEST_PG
 times out on the old code and passes on the new.
 
 **`arc-relay.MD` updated to match:** §2.1, §8.1 (with an example), §10.2, §12, §15 and §17.
+
+## 5c. Found while updating the doc — FIXED (2026-12-20)
+
+1. **`list_page(distinct=True)`'s `total` ignored `distinct`** (counted every
+   matching row). It now counts the distinct rows, as a subquery over the same
+   `SELECT DISTINCT`. Test: `tests/test_list_page_distinct.py`. (`reads.py`)
+2. **`@arc.relay.task(timeout=...)` was silently dropped without `lineup`.**
+   The decorator now records it on the function, and relay's own runs (the
+   in-process, durable and reaped paths) use it instead of
+   `relay_job_timeout_seconds`; 0 = no limit, negative is refused, as in
+   lineup. Tests: `tests/test_job_deadline.py`. (`background_jobs.py`)
 
 ## 6. Additional methods genuinely worth adding (not present in the code at all)
 

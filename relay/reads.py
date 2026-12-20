@@ -337,9 +337,25 @@ class ReadsMixin:
             ref_columns=self._psqldb.ref_columns(),
             schema_lookup=self._psqldb.schema,
         )
-        count_sql, count_params = query.build_count(
-            table, schema, filters=filters, ref_columns=self._psqldb.ref_columns()
-        )
+        if distinct:
+            # The total must count what the page shows: distinct combinations, not every matching row.
+            distinct_sql, count_params = query.build_select(
+                table,
+                schema,
+                filters=filters,
+                fields=fields,
+                order_by=None,
+                limit=None,
+                offset=0,
+                distinct=True,
+                ref_columns=self._psqldb.ref_columns(),
+                schema_lookup=self._psqldb.schema,
+            )
+            count_sql = f"SELECT count(*) FROM ({distinct_sql}) AS _distinct_rows"
+        else:
+            count_sql, count_params = query.build_count(
+                table, schema, filters=filters, ref_columns=self._psqldb.ref_columns()
+            )
         async with self._connection(new_transaction=new_transaction) as conn:
             rows = await conn.fetch(select_sql, *select_params)
             total = await conn.fetchval(count_sql, *count_params)

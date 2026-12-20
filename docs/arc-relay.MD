@@ -119,7 +119,10 @@ await arc.relay.save(
 lock, so two simultaneous calls with the same `match_on` values can't both
 insert a duplicate. When `match_on` DOES match a real unique
 column/constraint, the lock is skipped — Postgres's own constraint already
-guarantees no duplicate, which is an even stronger guarantee.
+guarantees no duplicate, which is an even stronger guarantee. In that case
+the rare loser of a simultaneous race gets pgdb's friendly duplicate-value
+`ValidationError`, not a lock wait — catch it if two callers may really
+save the same key at the same moment.
 
 **Blocking insert or update on purpose — `allow_insert` / `allow_update`
 (both default `True` — nothing changes unless you set one `False`):**
@@ -274,6 +277,10 @@ of them (an intentional fan-out) — `save()` would instead raise an error.
 Pass `limit=N` to cap how many rows one input row's `match_on` is allowed
 to touch, if you want a safety rail.
 
+`match_on` lookups for the whole batch are done together (grouped with
+`any_of`, §7.3), not one query per input row, so a large `save_many()`
+with `match_on` does not turn into thousands of small reads.
+
 **`allow_insert`/`allow_update` here too** (§2.1) — same meaning as
 `save()`'s own, but checked ONCE for the whole batch, after every row's
 insert-or-update kind is resolved: if even a single row in the batch would
@@ -380,6 +387,15 @@ Pass an explicit `limit=N` to change it for one call (rejected if it's over
 literally: fetch everything matching the filter, no cap, ever. See §7 for
 the full filter syntax.
 
+**`distinct=True`** returns each unique combination of the requested
+`fields` once (`SELECT DISTINCT`):
+
+```python
+departments = await arc.relay.list(
+    "employee", fields=["department_id"], filters={"status": "Active"}, distinct=True, limit=None,
+)
+```
+
 ### 2.7 `await arc.relay.list_page(table, ...)`
 
 **What it does:** Exactly what `list()` returns, PLUS the total count of
@@ -396,6 +412,10 @@ rows, total = await arc.relay.list_page(
 Returns a plain `(rows, total)` tuple — not a fixed-shape dict — because
 deciding the wire/response shape is the whitelisted function's job, not
 this method's.
+
+`list_page()` takes `distinct=True` too, and then `total` counts the
+distinct combinations (the same thing the pages list), not every matching
+row.
 
 ### 2.8 `await arc.relay.count(table, filters=...)`
 
@@ -685,6 +705,23 @@ legitimate call chain.
 
 ---
 
+### 4.8 `arc.relay.hooks()` — list every hook
+
+**What it does:** Returns every registered hook as a list of dicts —
+`table`, `event`, `handler`, `plugin`, `file`, `line`, and `position` (its
+place in the run order among hooks of the same table and event), sorted by
+table then event. Read-only: the hooks counterpart of
+`arc.relay.whitelisted()` (§5.7), used by `arc events` and handy for "what
+runs when this table is saved?"
+
+```python
+for h in arc.relay.hooks():
+    if h["table"] == "employee":
+        print(h["event"], h["position"], h["plugin"], f'{h["file"]}:{h["line"]}')
+```
+
+---
+
 ## 5. Whitelisting — Making a Function Callable (and Reachable Over HTTP)
 
 **A "whitelisted function" is the ONLY way anything becomes reachable from
@@ -725,8 +762,28 @@ async def public_signup(email: str, full_name: str) -> dict:
 |-------------------|-------------------------------------------------------------------------------------------------------|
 | `methods`         | Which HTTP verbs reach this function. Omit it entirely and EVERY verb works — the function body (and `dry_run`, see below) decides what actually happens, RPC-style. Pass an explicit list (e.g. `["POST"]`) to restrict. |
 | `roles`           | Which caller roles may call this over HTTP. Omit it and the default is "any authenticated caller" (**not public** — that's a deliberate, safe default). Public access always needs an explicit `roles=["Guest"]`, never a fallback. |
-| `path`            | The URL. Defaults to `/api/v1/<plugin>.<function_name>` if you don't set one.                     |
+| `path`            | The URL. Defaults to `/api/v1/<plugin>.<function_name>` if you don't set one. May contain `{name}` placeholders (`path="/files/{file_id}"`); each becomes a parameter, and it **wins over** a query-string or body value of the same name. |
 | `max_body_bytes`  | A per-route body-size ceiling, if this one route needs a bigger (or smaller) limit than the project-wide default. |
+| `etag`            | Conditional GET. Default (`None`) = on for GET/QUERY: the response gets a strong ETag, and a request with a matching `If-None-Match` gets an empty 304 instead of the full body. Pass `etag=False` for a response that differs on every call. Has no effect on other verbs. |
+| `trace`           | Default (`None`) = traced like everything else. `trace=False` gives this route no OpenTelemetry span — for noisy endpoints such as health checks. The global tracing settings still decide everything else. |
+| `stream_body`     | `True` for a big upload: the body is not read into memory first. The function must declare a `request` parameter and read `request.stream.chunks()` as pieces arrive; roles are checked before the first byte, and `max_body_bytes` is enforced while streaming. Registering it raises if the installed gateway can't stream. |
+
+`methods=None` means all of `GET`, `QUERY`, `POST`, `PUT`, `PATCH` and `DELETE`.
+
+```python
+@arc.relay.whitelist(methods=["GET"], path="/files/{file_id}", etag=False)
+async def file_info(file_id: UUID) -> dict:
+    ...
+
+@arc.relay.whitelist(methods=["POST"], stream_body=True, max_body_bytes=500 * 1024 * 1024)
+async def upload(request) -> dict:
+    async for chunk in request.stream.chunks():   # or: await request.stream.read_all(max_bytes=...)
+        ...
+```
+
+Every whitelisted function also feeds the auto-generated API docs at
+`/openapi`: its parameters (or its Struct payload) and return type become
+that route's request and response schema.
 
 The function's own name becomes part of its identity:
 `arc.relay.call("hrms.get_employee", employee_id=...)` — `<plugin>.<function name>`.
@@ -766,8 +823,11 @@ async def create_employee(payload: CreateEmployeePayload) -> dict:
     return await arc.relay.save("employee", {"full_name": payload.full_name, "email": payload.email})
 ```
 
-You can't mix the two styles — a function is either "several typed scalar
-params" or "one Struct payload param," never both.
+Pick one style per function: either "several typed scalar params" or
+"one Struct payload param." Two Struct parameters are refused when the
+function is registered (`RuntimeError`). **One Struct plus a scalar
+parameter is NOT refused, but it doesn't work:** the scalar never receives
+the caller's value. Put every input field inside the Struct instead.
 
 ### 5.3 Parameters that get injected automatically
 
@@ -779,6 +839,7 @@ for you — the caller can never forge these via the query string or body:
 | `identity`       | The resolved caller identity (or `None`) — who's actually calling |
 | `client_ip`      | The caller's real IP (proxy-aware)                                  |
 | `cookies`        | The request's cookies, as a dict                                    |
+| `headers`        | The request's headers                                               |
 | `request`        | The raw request object, for the rare case a JSON-kwargs shape can't represent what you need (e.g. reading an uploaded file's raw bytes) |
 | `request_id`     | This request's own correlation id (also visible in logs)            |
 | `dry_run`        | `True` when this call came in over a "safe" verb (GET/QUERY) against a write-capable endpoint — see §5.4 |
@@ -793,7 +854,7 @@ async def change_my_password(new_password: str, identity=None) -> dict:
 ### 5.4 `dry_run` — a safety net for accidental writes over GET
 
 If someone calls a write-capable, unrestricted (`methods=None`) endpoint
-with GET, relay automatically makes every `arc.relay.save`/`save_many`/
+with GET (or QUERY — the two "safe" verbs), relay automatically makes every `arc.relay.save`/`save_many`/
 `delete`/`delete_many` call made during that request roll back at the very
 end — **whether or not the function itself asked for the `dry_run`
 kwarg.** This is why leaving `methods` unrestricted is safe by default: a
@@ -895,6 +956,23 @@ an error.
 
 ---
 
+### 6.3 Returning a file or your own stream
+
+A whitelisted function may also return gateway's own response objects,
+passed straight through (no JSON wrapping, no dry-run handling — they are
+reads):
+
+- **`FileResponse`** (`gateway.request.FileResponse`) — a file on disk.
+  The server sends it at the client's pace, without the worker holding the
+  bytes in memory. The path is not checked: only return files the caller
+  may see.
+- **`StreamResponse`** (`gateway.request.StreamResponse`) — a chunked
+  response you build yourself from an async iterator you already have.
+
+filer's file download is the in-tree example of both.
+
+---
+
 ## 7. The Query Engine — Filters, in Full
 
 Every `filters={...}` dict you pass to `get`/`list`/`list_page`/`count`/
@@ -943,6 +1021,11 @@ filters = {
 }
 ```
 
+Raw `like`/`ilike` patterns are limited to **200 characters and 10
+wildcards** (`%` or `_`); longer or wilder patterns raise `QueryError`.
+`contains`/`startswith`/`endswith` escape your text, so they have no such
+limit — prefer them for user-typed search.
+
 ### 7.3 `any_of` — the one escape hatch for OR
 
 Filters are implicit-AND by default, with exactly one bounded way to
@@ -970,6 +1053,8 @@ filters = {
   from a related row is `arc.relay.resolve(...)` (§2.10), explicitly, one
   hop.
 - `aggregate()` has no `HAVING` and no `resolve()`.
+- Size limits, each a `QueryError` when exceeded: at most **5** `order_by`
+  fields, **10** `aggregates`, **10** `any_of` branches.
 
 If you need something outside these bounds, that's what `arc.relay.sql(...)`
 (§2.11) is for.
@@ -1028,9 +1113,15 @@ async def request_report(employee_id: str) -> dict:
 **Three behaviors depending on what's installed AND what `fn` looks like,
 same call:**
 
-- **`lineup` installed:** durable — handed off to Redis (or Valkey,
-  whichever `redix_url` points at); a separate `arc lineup worker` process
-  actually runs it later, so it survives this process crashing/restarting.
+- **`lineup` installed:** durable — `lineup` first writes a
+  `status="Queued"` row into `_job_log` (with everything needed to re-run
+  the job), and only then hands the job to Redis (or Valkey, whichever
+  `redix_url` points at); a separate `arc lineup worker` process actually
+  runs it later. So it survives this process crashing/restarting, Redis
+  being unreachable at the moment of the hand-off, and a worker dying
+  mid-job: lineup's own poller re-runs a stale "Queued" row straight from
+  Postgres. (A job fired by a `cron` schedule never passes through
+  `enqueue()`, so it has no "Queued" row — only a row recording its run.)
 - **No `lineup`, but `fn` is "durable-eligible":** ALSO durable, via a
   Postgres outbox pattern — no Redis needed. `fn` qualifies if it's a
   genuine, resolvable, module-level function (not a lambda or closure —
@@ -1041,7 +1132,10 @@ same call:**
   Postgres row, durable before anything runs — then immediately
   self-claims it and runs it in-process, same near-zero latency as the
   plain fallback always had. If this process dies before finishing, the
-  row is left claimed with a short lease; relay's own background poller
+  row is left claimed with a 60-second lease (renewed every 20 seconds
+  while the job is really still running, so a slow job is never mistaken
+  for a dead one; a `claim_token` stops a reclaimed job's old runner from
+  overwriting the new one's result); relay's own background poller
   (started whenever `arc.relay.open()` runs — i.e. any process running
   behind Gateway, independent of `lineup` entirely) notices the expired
   lease every 15 seconds and re-runs the job from the row's own payload —
@@ -1103,7 +1197,7 @@ now owns, or silently no-oping every write forever because it inherited
 `user`/`roles` (§9) — so a slow job is still traceable back to who/what
 triggered it, in `_job_log`.
 
-### 8.2 `@arc.relay.task(queue="default", cron=None)`
+### 8.2 `@arc.relay.task(queue="default", cron=None, timeout=None)`
 
 **What it does:** Declares a function as a proper, named background task
 ahead of time — optionally on a recurring schedule.
@@ -1126,6 +1220,43 @@ the function unchanged, and relay warns you at boot that the schedule
 won't fire on its own — you'd call it manually via `arc.relay.enqueue(fn)`
 or an external cron instead.
 
+**`timeout=` (seconds)** is this task's own time limit (0 = no limit); a
+job that runs longer is cancelled and recorded as failed. It replaces the
+general setting for this one task: `lineup_job_timeout_seconds` when
+`lineup` runs it, `relay_job_timeout_seconds` (§12) when relay runs it
+itself (no `lineup`). A negative value is refused.
+
+### 8.2a `arc.relay.declare_queue(queue)` — make a worker listen
+
+A `lineup` worker only listens on queues that existed when it booted, and
+boot only creates queues named by an `@arc.relay.task(queue=...)`. A queue
+you only ever reach with ad hoc `arc.relay.enqueue(fn, queue="mail")`
+calls doesn't exist in a fresh worker, so **jobs pile up in Redis, nothing
+runs them, and no error is raised** (this is how outgoing mail was once
+silently lost). Call `declare_queue` for such queues in your plugin's
+`register()`. Without `lineup` it does nothing, so it's always safe to call.
+
+```python
+def register(kernel):
+    kernel.get("relay").declare_queue("mail")
+```
+
+### 8.2b `arc.relay.in_write_transaction()`
+
+`True` while the caller is inside a write that hasn't finished yet (a
+`validate`/`before_save`/`after_save`/`before_delete`/`after_delete` hook,
+or code such a hook called); `False` in a handler, the CLI, a job, and in
+`after_commit`/`on_rollback`. For helpers that wrap `enqueue()` and would
+otherwise await its Task (§8.1):
+
+```python
+async def send(...):
+    task = arc.relay.enqueue(_deliver, ...)
+    if arc.relay.in_write_transaction():
+        return          # released when the write commits; don't wait for it here
+    await task
+```
+
 ### 8.3 `register_tasks(tasks_dir)`
 
 Same auto-loading pattern as hooks/api — loads every file in
@@ -1139,14 +1270,24 @@ Every job run through `enqueue()`'s in-process fallback (and everything
 queue, status (success/failed), timings, and — thanks to the call-context
 carrying over — which request and which user triggered it. This is a
 system table (hard-deleted, never soft-deleted) with its own retention
-job; see §8.5.
+job; see §8.5. A durable row also carries `payload` (what's needed to
+re-run the job), `queued_at`, and the claim columns `claimed_by`,
+`lease_expires_at` and `claim_token` used by the pollers in §8.1.
 
-### 8.5 Job log retention
+### 8.5 Retention — job log, trash and audit history
 
-Relay registers its own maintenance job that prunes old `_job_log` rows
-(default: 60 days, the `job_log_retention_days` setting). With `lineup`
-installed this runs on its own schedule; without it, run
-`arc relay prune-job-log` by hand (or from an external cron).
+Relay registers three nightly maintenance jobs (with `lineup`):
+
+| Job           | Runs  | Deletes                                                         | Setting (0 = keep everything)          |
+|---------------|-------|-----------------------------------------------------------------|----------------------------------------|
+| `prune_job_log` | 02:00 | `_job_log` rows older than this                                 | `job_log_retention_days` (60)          |
+| `prune_trash`   | 02:20 | `_trash` rows (snapshots of deleted rows, tables, columns) older than this | `trash_retention_days` (90) |
+| `prune_audit`   | 02:30 | each plugin's `_audit_*` change-history rows older than this    | `audit_retention_days` (**0** — audit history is kept forever unless you choose otherwise) |
+
+Deletes run in batches of 5,000, so no long lock is held. Without `lineup`
+the schedules never fire: `arc relay prune-job-log` runs the first by hand
+(or from an external cron). **There is no CLI command for trash or audit
+pruning yet**, so without `lineup` those two never run.
 
 ---
 
@@ -1263,6 +1404,13 @@ unhandled `QueryError` reaching Gateway becomes a generic 500, on purpose,
 because "your filter dict is malformed" is a bug in the calling code, not
 a business rule to report nicely to an end user).
 
+### 11.2a Exception and shape classes on `arc.relay`
+
+So you never import relay's modules directly, these are available as
+attributes: `arc.relay.RelayError`, `arc.relay.QueryError`,
+`arc.relay.HookContext`, `arc.relay.Doc`, `arc.relay.CallContext` and
+`arc.relay.WhitelistedFunction` — e.g. `except arc.relay.RelayError:`.
+
 ### 11.3 `arc.relay.log(message, level="info", **context)`
 
 Writes a line through relay's own logger (`logging.getLogger("relay")`) —
@@ -1271,6 +1419,14 @@ gets automatically (see `docs/arc-kernel.MD` §4.2). `level` can be
 `"info"`, `"success"`, `"warning"`, or `"error"` — `"success"` is relay's
 own vocabulary, preserved as-is in the JSON output even though it maps to
 plain `INFO` for dispatch.
+
+### 11.4 `await arc.relay.health()`
+
+The standard health report every ARC capability gives the admin health
+page: number of hooks and whitelisted functions, and which backends are in
+use — `"redix"` or `"in-process fallback"` for cache/locks, `"lineup
+(TaskIQ + Redis)"` or `"in-process fallback"` for background jobs. A
+fallback shows as a warning, since it isn't shared between workers.
 
 ---
 
@@ -1282,8 +1438,13 @@ plain `INFO` for dispatch.
 | `relay_list_max_limit`        | 1000    | Hard ceiling on any explicit `limit` you DO pass |
 | `relay_lock_timeout_seconds`  | 5.0     | How long `save(lock=True)` waits for a row another write holds before failing with a 409 `row_locked` (0 = never wait; a call's own `lock_timeout` overrides it). Also the most any `new_transaction=True` write started inside another write waits for a row lock |
 | `job_log_retention_days`      | 60      | How long `_job_log` rows are kept before pruning |
+| `relay_job_timeout_seconds`   | 1800    | The longest one job that relay runs itself (no `lineup`) may run; it is then cancelled and recorded as failed, so a stuck job can't hold a database connection forever. 0 = no limit. A task's own `timeout=` overrides it; with `lineup`, `lineup_job_timeout_seconds` applies instead (§8.2) |
+| `trash_retention_days`        | 90      | How long `_trash` snapshots of deleted rows are kept (0 = forever) — §8.5 |
+| `audit_retention_days`        | 0       | How long `_audit_*` change history is kept (0 = forever) — §8.5 |
 
-Change any of these with `arc settings set <key> <value>`.
+Change any of these with `arc settings set <key> <value>`. Relay refuses
+to boot if `relay_list_default_limit` is greater than
+`relay_list_max_limit` — every plain `list()` would otherwise fail.
 
 ---
 
@@ -1460,13 +1621,18 @@ Postgres's own row lock and so also works across worker processes without
 | Make a function callable / HTTP-reachable                        | `@arc.relay.whitelist(methods=..., roles=..., path=...)` |
 | Call a whitelisted function directly, in-process                   | `await arc.relay.call(name, **kwargs)`               |
 | List every whitelisted function                                    | `arc.relay.whitelisted()`                             |
+| List every hook                                                    | `arc.relay.hooks()`                                   |
+| Return a file from disk / your own stream                          | return `FileResponse` / `StreamResponse` (§6.3)       |
 | Stream a large or long-running response                             | `arc.relay.stream(source)` / `await arc.relay.publish(event, **payload)` |
 | Run something in the background                                     | `arc.relay.enqueue(fn, *args, queue=...)`            |
-| Declare a schedulable/durable background task                       | `@arc.relay.task(queue=..., cron=...)`               |
+| Declare a schedulable/durable background task                       | `@arc.relay.task(queue=..., cron=..., timeout=...)`  |
+| Make a worker listen on an ad hoc queue                              | `arc.relay.declare_queue(queue)`                     |
+| Am I inside an unfinished write?                                     | `arc.relay.in_write_transaction()`                   |
 | Cache a value                                                          | `await arc.relay.cache_set/get/delete(key, ...)`     |
 | Prevent two callers from racing                                        | `async with arc.relay.lock(name):`                   |
 | Know who's calling, right now                                          | `arc.relay.context()`                                |
 | Log a message                                                            | `arc.relay.log(message, level=...)`                  |
+| Health report                                                            | `await arc.relay.health()`                           |
 
 ---
 
@@ -1495,6 +1661,10 @@ Postgres's own row lock and so also works across worker processes without
 - **The durable job reaper refuses to dispatch a `_job_log` payload whose
   module isn't an installed plugin** — closing a path where a crafted or
   stale row's `module` field could otherwise get imported and called.
+  The check is per plugin, not per function: a forged row can still name
+  any module-level function of an installed plugin. That's acceptable
+  because only trusted code writes `_job_log`, but treat write access to
+  that table as the ability to run plugin code.
 - **The durable job reaper now heartbeats its lease and fences completion
   with a `claim_token`**, instead of a single claim-at-start with no
   renewal. A long-running job whose lease expired before it finished
