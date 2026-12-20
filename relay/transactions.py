@@ -155,13 +155,37 @@ class TransactionsMixin:
                 code="write_recursion_limit",
             )
         depth_token = _write_depth.set(depth + 1)
+        # A new_transaction write started from inside another write runs on its own connection. If it
+        # touches a row the outer write has already changed, it waits for the outer write, which is
+        # waiting for it. Postgres cannot see that as a deadlock, so without a limit it waits forever.
+        bound_wait = new_transaction and depth > 0
         try:
             async with self._connection(new_transaction=new_transaction) as conn:
+                previous_lock_timeout = None
+                if bound_wait:
+                    previous_lock_timeout = await conn.fetchval("SELECT current_setting('lock_timeout')")
+                    milliseconds = max(1, math.ceil(self._lock_timeout * 1000))
+                    await conn.execute("SELECT set_config('lock_timeout', $1, false)", f"{milliseconds}ms")
                 token = _active_conn.set(conn)
                 try:
                     yield conn
+                except Exception as exc:
+                    if bound_wait and getattr(exc, "sqlstate", None) == _SQLSTATE_LOCK_NOT_AVAILABLE:
+                        raise RelayError(
+                            "this new_transaction=True write waited too long for a row that another write "
+                            "is still changing (often the very write whose hook started it) — it was "
+                            "cancelled; leave out new_transaction=True for that row, or try again.",
+                            status=409,
+                            code="row_locked",
+                        ) from exc
+                    raise
                 finally:
                     _active_conn.reset(token)
+                    if previous_lock_timeout is not None:
+                        with contextlib.suppress(Exception):
+                            await conn.execute(
+                                "SELECT set_config('lock_timeout', $1, false)", previous_lock_timeout
+                            )
         finally:
             _write_depth.reset(depth_token)
 

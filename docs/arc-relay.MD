@@ -194,6 +194,13 @@ Things worth knowing:
   `new_transaction=True` is a different connection, so it *does* wait on
   the outer write's lock; with the timeout that shows up as a 409 instead
   of a hang.
+- **Any `new_transaction=True` write started from inside another write
+  (a hook) waits at most `relay_lock_timeout_seconds` for a row lock**,
+  with or without `lock=True`. Without that limit, such a write on a row
+  the outer write had already changed waited for the outer write, which
+  was waiting for it — something Postgres cannot detect as a deadlock, so
+  it never ended. It now fails with a 409 `row_locked` instead. Writes
+  that are not inside another write get no new limit.
 - **It lasts exactly as long as the write.** There is no "release" call:
   commit or rollback (or the process dying) frees it. Keep slow work — an
   external API call, say — out of the hooks of a write that holds a lock,
@@ -1060,6 +1067,30 @@ long-running Gateway process is around to notice and reap it" — a
 project that never runs Gateway at all (pure CLI/worker deployment, no
 `lineup` either) would have nothing polling for abandoned rows.
 
+**Dispatch waits for the enclosing write.** Called from inside a write
+(a `validate`/`before_save`/`after_save`/`before_delete`/`after_delete`
+hook), `enqueue()` does not dispatch the job until the outermost write has
+committed (or drops it if that write rolls back), so a rolled-back write
+never leaves a job behind. That means the returned `Task` cannot finish
+while that write is still running: **awaiting it inside that same write
+raises `RuntimeError` at once** (it used to wait for itself without end).
+Don't await it there — the job is still queued and its failures are
+logged — or enqueue from an `after_commit` hook, where awaiting is fine.
+`arc.relay.in_write_transaction()` tells a helper which case it is in
+(`arc.mail.send` uses it). `asyncio.wait()`/`gather()` on the Task skip
+this check, so don't use them on it inside a write either.
+
+```python
+@arc.relay.after_save
+async def queue_mail(ctx):
+    arc.relay.enqueue(send_mail, ctx.doc.id)          # fine: queued, sent after commit
+    # await arc.relay.enqueue(send_mail, ctx.doc.id)  # RuntimeError: inside its own write
+
+@arc.relay.after_commit
+async def queue_and_wait(ctx):
+    await arc.relay.enqueue(send_mail, ctx.doc.id)    # fine: the write is over
+```
+
 Either way, it's still fire-and-forget from the caller's point of view —
 you get a `Task` back you can generally ignore.
 
@@ -1184,8 +1215,15 @@ lease, so a crashed holder eventually releases it, across every process.
 
 **Without `redix`:** a plain `asyncio.Lock` — only protects concurrent
 tasks in the SAME process (two separate worker processes can both "hold" a
-same-named lock at once), and never auto-expires — a crash while holding
-it deadlocks that name for the rest of the process's life.
+same-named lock at once). A caller waits at most `timeout` seconds for it
+and then gets `RelayError(status=409, code="lock_timeout")`; `timeout=0`
+means do not wait at all.
+
+**Either way, a task cannot take a lock it already holds:** asking for the
+same name again inside its own `async with` raises `RuntimeError` at once,
+instead of waiting for itself. `save()` with `match_on` takes such a lock
+too, so a hook must not `save()` the same `match_on` values on the same
+table again from inside that save.
 
 If your deployment runs more than one worker process (it almost certainly
 does), install `redix` for this to mean what it sounds like it means.
@@ -1242,7 +1280,7 @@ plain `INFO` for dispatch.
 |-------------------------------|---------|---------------------|
 | `relay_list_default_limit`    | 20      | Row cap for `list()`/`list_page()` when you don't pass `limit` |
 | `relay_list_max_limit`        | 1000    | Hard ceiling on any explicit `limit` you DO pass |
-| `relay_lock_timeout_seconds`  | 5.0     | How long `save(lock=True)` waits for a row another write holds before failing with a 409 `row_locked` (0 = never wait; a call's own `lock_timeout` overrides it) |
+| `relay_lock_timeout_seconds`  | 5.0     | How long `save(lock=True)` waits for a row another write holds before failing with a 409 `row_locked` (0 = never wait; a call's own `lock_timeout` overrides it). Also the most any `new_transaction=True` write started inside another write waits for a row lock |
 | `job_log_retention_days`      | 60      | How long `_job_log` rows are kept before pruning |
 
 Change any of these with `arc settings set <key> <value>`.
@@ -1377,6 +1415,10 @@ Postgres's own row lock and so also works across worker processes without
 - **Using `save()` for a bulk operation in a loop.** Use `save_many()` —
   one shared transaction, not one per row, and hooks still fire per row
   the same way.
+- **Awaiting `arc.relay.enqueue(...)` inside a `validate`/`before_save`/
+  `after_save`/`before_delete`/`after_delete` hook.** The job only starts
+  once that write commits, so this raises `RuntimeError`. Call it without
+  `await`, or enqueue from `after_commit`.
 - **Calling `arc.lineup.*` directly.** Always go through
   `arc.relay.enqueue`/`.task`/`.register_tasks` — that's the one facade
   every plugin should depend on; it degrades gracefully when `lineup`
@@ -1429,6 +1471,16 @@ Postgres's own row lock and so also works across worker processes without
 ---
 
 ## 17. Recent Security & Correctness Fixes
+
+- **Three waits that could never end now fail fast** (over HTTP they used
+  to end only at gateway's 60-second handler timeout, holding a database
+  connection all along; from the CLI, a routine or a script, never):
+  awaiting an `enqueue()` Task inside the write that queued it raises
+  `RuntimeError` (§8.1); a `new_transaction=True` write inside another
+  write waits at most `relay_lock_timeout_seconds` for a row lock, then
+  409 `row_locked` (§2.1); `arc.relay.lock()` refuses a lock the same task
+  already holds, and its in-process fallback now enforces `timeout`
+  (§10.2). Tests: `tests/test_hang_guards.py`.
 
 - **Raw `like`/`ilike` filters now bound pattern length (≤200 chars) and
   wildcard count (≤10 `%`/`_`)** — `MAX_LIKE_PATTERN_LENGTH` /

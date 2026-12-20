@@ -69,6 +69,26 @@ _LEASE_RENEW_INTERVAL_SECONDS = _JOB_LEASE_SECONDS / 3
 _REAP_INTERVAL_SECONDS = 15
 
 
+class _EnqueuedTask(asyncio.Task):
+    """The Task enqueue() returns when the job has to wait for a write to finish.
+
+    A job enqueued from inside a write (a validate / before_save / after_save hook) only starts once that
+    write ends, so awaiting it from inside the same write waits on itself. Awaiting it there raises at once
+    instead of hanging. Awaiting it anywhere else (after_commit, an API handler, another request) is normal."""
+
+    _arc_waiters: Any = None
+
+    def __await__(self):
+        waiters = self._arc_waiters
+        if waiters is not None and not waiters.resolved and _postcommit_waiters.get() is waiters:
+            raise RuntimeError(
+                "awaited the Task from arc.relay.enqueue() inside the write that queued it — the job only "
+                "starts once that write commits, so this would wait forever. Don't await it here (the job "
+                "is still queued, and its failures are logged), or enqueue it from an after_commit hook."
+            )
+        return super().__await__()
+
+
 def _durable_job_reference(fn: Any) -> tuple[str, str] | None:
     """(module_path, qualname) if `fn` can be reconstructed and re-called
     by a DIFFERENT process/task later — the same resolvability contract
@@ -163,6 +183,14 @@ class BackgroundJobsMixin:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
         return task
+
+    def _start_gated(self, coro: Awaitable[Any], waiters: Any) -> asyncio.Task:
+        """Starts a job body that may wait on `waiters` (the enclosing write) before dispatching."""
+        if waiters is None or waiters.resolved:
+            return self._track_task(asyncio.create_task(coro))
+        task = _EnqueuedTask(coro)
+        task._arc_waiters = waiters
+        return self._track_task(task)
 
     def _dispatch_module_allowed(self, module_path: str | None) -> bool:
         """Whether `module_path` names code this project is willing to
@@ -449,10 +477,12 @@ class BackgroundJobsMixin:
 
         Do NOT `await` the returned Task from inside a write (before_save,
         after_save, validate ...): it only finishes once the write commits,
-        and the write cannot commit while its own hook waits on it, so the
-        request hangs. Drop the Task there (the job is tracked and its
-        failures are logged), and use `in_write_transaction()` in a helper
-        that would otherwise wait for it (`arc.mail.send` does)."""
+        and the write cannot commit while its own hook waits on it. Doing so
+        raises RuntimeError at once (_EnqueuedTask) rather than hanging. Drop
+        the Task there (the job is tracked and its failures are logged), and
+        use `in_write_transaction()` in a helper that would otherwise wait for
+        it (`arc.mail.send` does). asyncio.wait()/gather() on the Task do not
+        go through that check, so they still must not be used there."""
         waiters = _postcommit_waiters.get()
 
         def _await_gate() -> "asyncio.Future | None":
@@ -498,7 +528,7 @@ class BackgroundJobsMixin:
 
             # _track_task: most callers drop the returned Task — without a
             # strong reference here it could be GC-cancelled mid-handoff.
-            task = self._track_task(asyncio.create_task(_handoff()))
+            task = self._start_gated(_handoff(), waiters if gate is not None else None)
 
             def _on_enqueue_done(t: asyncio.Task) -> None:
                 if t.cancelled():
@@ -540,7 +570,7 @@ class BackgroundJobsMixin:
                     fn, args, kwargs, payload=payload, queue=queue, call_ctx=call_ctx
                 )
 
-            task = self._track_task(asyncio.create_task(_run_durable()))
+            task = self._start_gated(_run_durable(), waiters if gate is not None else None)
 
             def _on_durable_done(t: asyncio.Task) -> None:
                 if t.cancelled():

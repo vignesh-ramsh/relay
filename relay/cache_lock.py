@@ -15,9 +15,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time as time_module
+from contextvars import ContextVar
 from typing import Any
 
 import arc
+
+from .shapes import RelayError
 
 # Cap on the in-process cache_get/cache_set fallback (no redix installed) —
 # see cache_set's own comment for why the existing expiry sweep alone isn't
@@ -25,6 +28,12 @@ import arc
 # have redix or not" concern, not something a project would ever want to
 # tune per environment.
 _LOCAL_CACHE_MAX_ENTRIES = 10_000
+
+# (lock name, task) for every arc.relay.lock() the current task is inside. Asking again for a lock the same
+# task already holds can only ever wait for itself, so lock() refuses it at once instead.
+_held_locks: ContextVar[frozenset[tuple[str, asyncio.Task | None]]] = ContextVar(
+    "arc_relay_held_locks", default=frozenset()
+)
 
 
 class CacheLockMixin:
@@ -99,18 +108,40 @@ class CacheLockMixin:
     def lock(self, name: str, *, timeout: float = 10.0):
         """`async with arc.relay.lock("job:123"):` either way. redix-backed:
         a real distributed lock, `timeout` is its auto-expiry lease (so a
-        crashed holder eventually releases it). Local fallback: a plain
-        `asyncio.Lock` — protects concurrent tasks in THIS process only
-        (two Gateway workers can both "hold" a same-named lock at once),
-        and has no auto-expiry at all — a crashed holder deadlocks that
-        lock name for the rest of the process's life. `timeout` is accepted
-        for API symmetry but not enforced here."""
-        if self._redix is not None:
-            return self._redix.lock(name, timeout=timeout)
-        return self._local_lock_cm(name)
+        crashed holder eventually releases it) and also how long to wait
+        for it. Local fallback: a plain `asyncio.Lock` — protects concurrent
+        tasks in THIS process only (two Gateway workers can both "hold" a
+        same-named lock at once); it waits at most `timeout` seconds for the
+        lock (0 = do not wait) and then raises RelayError 409 `lock_timeout`.
+
+        Either way, asking for a lock this same task already holds raises
+        RuntimeError at once: it could only ever wait for itself."""
+        return self._guarded_lock(name, timeout)
 
     @contextlib.asynccontextmanager
-    async def _local_lock_cm(self, name: str):
+    async def _guarded_lock(self, name: str, timeout: float):
+        me = asyncio.current_task()
+        held = _held_locks.get()
+        if (name, me) in held:
+            raise RuntimeError(
+                f"arc.relay.lock({name!r}) is already held by this same task — taking it again would "
+                f"wait for itself forever. A save() with match_on also takes a lock like this, so a "
+                f"hook must not save the same match_on values on the same table again."
+            )
+        inner = (
+            self._redix.lock(name, timeout=timeout)
+            if self._redix is not None
+            else self._local_lock_cm(name, timeout)
+        )
+        async with inner as token:
+            reset = _held_locks.set(held | {(name, me)})
+            try:
+                yield token
+            finally:
+                _held_locks.reset(reset)
+
+    @contextlib.asynccontextmanager
+    async def _local_lock_cm(self, name: str, timeout: float):
         # Refcounted: the entry lives while any task holds OR waits on the
         # lock, and is dropped when the last one leaves — a plain
         # setdefault() dict grew one permanent Lock per distinct name for
@@ -126,8 +157,27 @@ class CacheLockMixin:
             lock, count = entry
         self._local_locks[name] = (lock, count + 1)
         try:
-            async with lock:
-                yield
+            if timeout > 0:
+                try:
+                    await asyncio.wait_for(lock.acquire(), timeout)
+                except TimeoutError:
+                    raise RelayError(
+                        f"lock {name!r} is held by someone else and was not released within {timeout:g}s — try again.",
+                        status=409,
+                        code="lock_timeout",
+                    ) from None
+            elif lock.locked():
+                raise RelayError(
+                    f"lock {name!r} is held by someone else right now — try again.",
+                    status=409,
+                    code="lock_timeout",
+                )
+            else:
+                await lock.acquire()
+            try:
+                yield None
+            finally:
+                lock.release()
         finally:
             lock2, count2 = self._local_locks[name]
             if count2 <= 1:
