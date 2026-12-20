@@ -151,6 +151,19 @@ def _inspect_whitelisted_signature(
         coercible = _coercible_type(param.annotation)
         if coercible is not None:
             param_types[pname] = coercible
+    if payload_type is not None:
+        # With a payload parameter, every incoming value goes into the Struct and only the injected names are
+        # passed beside it, so any other parameter would silently never receive its value.
+        others = [
+            n for n in sig.parameters if n != payload_param and n not in _INJECTED_PARAM_NAMES
+        ]
+        if others:
+            raise RuntimeError(
+                f"whitelisted function takes the arc.codec.Struct payload '{payload_param}' and also "
+                f"{', '.join(repr(n) for n in others)} — beside a payload parameter only the injected names "
+                f"({', '.join(sorted(_INJECTED_PARAM_NAMES))}) can receive a value. Put those fields in the "
+                f"Struct instead (a path placeholder such as {{order_id}} fills a Struct field of that name)."
+            )
     return param_types, payload_type, payload_param
 
 

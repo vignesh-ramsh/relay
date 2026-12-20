@@ -613,6 +613,7 @@ shape depends on which event fired it:
 | `ctx.new`   | The row as it now is, AFTER the write (only set from `after_save` onward)      |
 | `ctx.doc`   | A friendlier view over the same data — see §4.4                               |
 | `ctx.error` | Only set for `on_rollback` — the exception that caused the rollback           |
+| `ctx.conn`  | The write's own database connection, in `validate`/`before_save`/`after_save`/`before_delete`/`after_delete`; `None` in `after_commit`/`on_rollback` (the connection is back in the pool by then). Rarely needed: every `arc.relay.*` call inside a hook already runs on it. Use it only when calling pgdb directly with `conn=` |
 
 ### 4.4 `ctx.doc` — the friendly way to read/write fields
 
@@ -824,10 +825,22 @@ async def create_employee(payload: CreateEmployeePayload) -> dict:
 ```
 
 Pick one style per function: either "several typed scalar params" or
-"one Struct payload param." Two Struct parameters are refused when the
-function is registered (`RuntimeError`). **One Struct plus a scalar
-parameter is NOT refused, but it doesn't work:** the scalar never receives
-the caller's value. Put every input field inside the Struct instead.
+"one Struct payload param." With a Struct parameter, every incoming value
+(query string, body, path placeholders) goes into the Struct, and only the
+injected names of §5.3 may sit beside it. Anything else — a second Struct,
+a plain `note: str`, an untyped parameter — is refused with `RuntimeError`
+when the function is registered, since it could never receive a value.
+A path placeholder fills the Struct field of the same name:
+
+```python
+class UpdateOrder(arc.codec.Struct):
+    order_id: str        # from the {order_id} placeholder
+    qty: int             # from the body
+
+@arc.relay.whitelist(methods=["POST"], path="/orders/{order_id}")
+async def update_order(payload: UpdateOrder, identity=None) -> dict:
+    ...
+```
 
 ### 5.3 Parameters that get injected automatically
 
@@ -1588,7 +1601,8 @@ Postgres's own row lock and so also works across worker processes without
   deployment.** It only works correctly within a single process — install
   `redix` if you run more than one worker.
 - **Mixing typed scalar parameters and a Struct payload parameter on the
-  same whitelisted function.** Pick one style per function.
+  same whitelisted function.** Registration refuses it — put the fields in
+  the Struct.
 - **Forgetting `roles=["Guest"]` for a genuinely public endpoint.** The
   default (`roles` omitted, or `["*"]`) means "any authenticated caller,"
   never public.
@@ -1637,6 +1651,11 @@ Postgres's own row lock and so also works across worker processes without
 ---
 
 ## 17. Recent Security & Correctness Fixes
+
+- **A Struct payload parameter beside any non-injected parameter is now
+  refused at registration** (§5.2). Before, the other parameter silently
+  got its default — or the call failed — whatever the caller sent.
+  Tests: `tests/test_whitelist_payload_params.py`.
 
 - **Three waits that could never end now fail fast** (over HTTP they used
   to end only at gateway's 60-second handler timeout, holding a database

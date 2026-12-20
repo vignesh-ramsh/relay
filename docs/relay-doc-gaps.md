@@ -110,25 +110,20 @@ currently mentioned nowhere. (`__init__.py:471-483`)
 These are bugs or rough edges in the *code*, found while validating the
 doc — worth a fix, independent of any doc update:
 
-1. **Mixing a `Struct` payload parameter with an extra scalar parameter
-   silently drops the scalar's value — no error, anywhere.**
-   `whitelist()` only guards against *two* `Struct`-typed parameters on
-   one function (raises at decoration time). A function with one `Struct`
-   param **and** one plain `int` param isn't rejected the same way — the
-   scalar parameter is quietly excluded from the payload-reshaping step,
-   so a caller-supplied value for it never reaches the function. This is
-   a correctness bug, not a documentation issue.
-   **Recommended fix:** raise the same `RuntimeError` at decoration time
-   that already guards the two-`Struct` case. (`whitelisting.py:124-154, 719-735`)
-2. **`HookContext.conn` is dead code.** The field exists on the dataclass
-   (`shapes.py:176`) but no caller ever populates it — every
-   `HookContext(...)` construction in `crud.py` omits `conn=`, so it's
-   always `None`, at every hook stage, not just postcommit. The
-   surrounding comments imply it becomes `None` only *by the time*
-   postcommit hooks run, which misleads a reader into thinking it's set
-   earlier. **Recommended fix:** either wire it up for precommit hooks
-   that want the raw connection, or delete the field and the misleading
-   comments. (`shapes.py:162-176`, `crud.py:100,139,472,507,554,837,844,946`)
+1. **FIXED (2026-12-20) — mixing a `Struct` payload parameter with any
+   other non-injected parameter** used to drop that parameter's value
+   silently. `whitelist()` now refuses it at registration with a
+   `RuntimeError` naming the parameter, like the two-`Struct` case. A path
+   placeholder still works: it fills the Struct field of the same name.
+   Tests: `tests/test_whitelist_payload_params.py`. (`whitelisting.py`
+   `_inspect_whitelisted_signature`)
+2. **CORRECTION — `HookContext.conn` is not dead code.** The earlier claim
+   here was wrong: it only looked at the `HookContext(...)` constructor
+   calls. `crud.py` assigns `ctx.conn = conn` right after (e.g.
+   `crud.py:109`), before `validate` runs, and sets it back to `None`
+   before postcommit hooks. It works; it was only undocumented. Now listed
+   in `arc-relay.MD` §4.3's `ctx` table. Nothing in this repo reads it, and
+   it stays for hooks that call pgdb directly with `conn=`.
 3. **No manual CLI escape hatch for trash/audit pruning.** `cli.py` only
    exposes `arc relay prune-job-log`. The two newer maintenance jobs,
    `prune_trash()` and `prune_audit()`, have no equivalent — a deployment
@@ -218,19 +213,16 @@ with the rest of the system, not a gap.
 
 ---
 
-## Suggested priority if `docs/arc-relay.MD` gets a revision pass
+## Status and what is left (2026-12-20)
 
-1. **High** — document the `enqueue()`-inside-a-hook dispatch-timing
-   gotcha (§3). Most likely to cause a real, hard-to-diagnose production
-   hang.
-2. **High** — add the three missing settings (§4), especially
-   `relay_job_timeout_seconds`.
-3. **Medium** — fix the Struct+scalar-param code bug (§5.1) — a one-line
-   `RuntimeError` guard, not just a doc fix.
-4. **Medium** — document `etag`, `trace`, `stream_body`, path params, and
-   `distinct=` — all real, already-shipped capabilities (§2).
-5. **Low** — `hooks()`, `declare_queue()`, `in_write_transaction()`, task
-   `timeout=`, `health()`, the undocumented query-engine bounds, and the
-   CLI/`ctx.conn` cleanup items (§5.2, §5.3).
-6. **For discussion, not a fix** — the three "additional methods" in §6:
+Done: every doc gap (§1–§4) is in `arc-relay.MD`; the three hangs (§5b),
+the two issues found while documenting (§5c) and the Struct-mixing bug
+(§5.1) are fixed and tested; §5.2 turned out to be a false finding.
+
+Still open:
+1. **Code** — `arc relay prune-trash` / `arc relay prune-audit` CLI
+   commands for installs without `lineup` (§5.3).
+2. **Note only** — the job-dispatch allow-list is per plugin, not per
+   function (§5.4); documented in `arc-relay.MD` §17, no change planned.
+3. **For discussion, not a fix** — the four "additional methods" in §6:
    worth raising with whoever owns relay's roadmap, not auto-implementing.
