@@ -144,7 +144,7 @@ def test_save_lock():
             started = time.monotonic()
             with pytest.raises(RelayError) as refused:
                 await relay.save("t_doc", {"id": doc_id, "title": "nope"}, lock=True, lock_timeout=0)
-            assert refused.value.status == 409 and refused.value.code == "row_locked"
+            assert refused.value.status == 409 and refused.value.code == "busy"
             assert time.monotonic() - started < 1.0
 
             # --- a short timeout: waits about that long, then the same 409
@@ -152,14 +152,14 @@ def test_save_lock():
             with pytest.raises(RelayError) as timed_out:
                 await relay.save("t_doc", {"id": doc_id, "title": "nope"}, lock=True, lock_timeout=0.4)
             waited = time.monotonic() - started
-            assert timed_out.value.code == "row_locked" and 0.3 < waited < 2.0
+            assert timed_out.value.code == "busy" and 0.3 < waited < 2.0
 
             # --- no lock_timeout given: the provider's setting is the limit
             quick = _provider(pool, lock_timeout=0.3)
             started = time.monotonic()
             with pytest.raises(RelayError) as by_setting:
                 await quick.save("t_doc", {"id": doc_id, "title": "nope"}, lock=True)
-            assert by_setting.value.code == "row_locked" and time.monotonic() - started < 2.0
+            assert by_setting.value.code == "busy" and time.monotonic() - started < 2.0
 
             release.set()
             await holder
@@ -272,7 +272,7 @@ def test_delete_lock():
             release, holder = await _hold(pool, ids[0])
             with pytest.raises(RelayError) as refused:
                 await relay.delete("t_doc", ids[0], lock=True, lock_timeout=0)
-            assert refused.value.status == 409 and refused.value.code == "row_locked"
+            assert refused.value.status == 409 and refused.value.code == "busy"
             release.set()
             await holder
             async with pool.acquire() as conn:
@@ -346,7 +346,7 @@ def test_save_many_lock():
                     ),
                     3,
                 )
-            assert refused.value.status == 409 and refused.value.code == "row_locked"
+            assert refused.value.status == 409 and refused.value.code == "busy"
             async with pool.acquire() as conn:
                 titles = {r["id"]: r["title"] for r in await conn.fetch("SELECT id, title FROM t_doc")}
                 assert titles[a] == "A1" and titles[b] == "B1" and titles[c] == "row2"
@@ -436,7 +436,7 @@ def test_delete_many_lock():
             release, holder = await _hold(pool, max(a, b, c))
             with pytest.raises(RelayError) as refused:
                 await asyncio.wait_for(relay.delete_many("t_doc", [a, b, c], lock=True, lock_timeout=0), 3)
-            assert refused.value.status == 409 and refused.value.code == "row_locked"
+            assert refused.value.status == 409 and refused.value.code == "busy"
             assert await count() == 3
             release.set()
             await holder

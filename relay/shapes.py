@@ -28,7 +28,12 @@ class RelayError(Exception):
     "log out an existing one and retry" — without it every such case would
     need its own bespoke non-2xx response shape, undiscoverable by the
     generic {error, code} handling every other whitelisted-function caller
-    already relies on."""
+    already relies on.
+
+    `message` is what an HTTP caller reads, unless `public` is given: then
+    `message` is the developer's detail (CLI, job log, server log) and the
+    caller reads `public`. `internal=True` is a fault of the server's own:
+    the caller gets the generic 500 and the log gets the traceback."""
 
     def __init__(
         self,
@@ -37,11 +42,19 @@ class RelayError(Exception):
         status: int = 400,
         code: str | None = None,
         extra: dict[str, Any] | None = None,
+        public: str | None = None,
+        internal: bool = False,
     ) -> None:
         self.message = message
         self.status = status
         self.code = code
         self.extra = extra
+        self.internal = internal
+        # What the gateway reads off any exception (gateway.errors). An internal fault has none.
+        self.public_message = None if internal else (public or message)
+        self.http_status = None if internal else status
+        self.http_code = code
+        self.http_extra = extra
         super().__init__(message)
 
 

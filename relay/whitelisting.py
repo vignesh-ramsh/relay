@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import importlib.util
 import inspect
+import logging
 import sys
 import types
 import typing
@@ -30,6 +31,8 @@ import arc
 
 from .ambient import _active_stream, _call_context, _dry_run
 from .shapes import CallContext, RelayError, RelayStream, WhitelistedFunction
+
+_logger = logging.getLogger("relay")
 
 # The concrete verb set a whitelisted function registers when `methods` is
 # left unspecified (docs: methods is a RESTRICTION when given, not a
@@ -240,6 +243,30 @@ def _attach_server_timezone_if_naive(value: Any) -> Any:
     return value
 
 
+def _type_name(annotation: Any) -> str | None:
+    """The plain name of an annotation, seeing through `X | None`."""
+    if typing.get_origin(annotation) in (typing.Union, types.UnionType):
+        options = [a for a in typing.get_args(annotation) if a is not type(None)]
+        annotation = options[0] if len(options) == 1 else None
+    return getattr(typing.get_origin(annotation) or annotation, "__name__", None)
+
+
+def _describe_bind_failure(signature: inspect.Signature, kwargs: dict[str, Any]) -> str:
+    """Which argument a failed bind was about, in our words rather than Python's."""
+    from gateway.errors import quoted
+
+    params = signature.parameters
+    named = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    missing = [n for n, p in params.items() if p.kind in named and p.default is p.empty and n not in kwargs]
+    if missing:
+        return f"Missing required field: {', '.join(quoted(n) for n in missing)}."
+    if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        unknown = [k for k in kwargs if k not in params]
+        if unknown:
+            return f"Unknown field: {', '.join(quoted(k) for k in unknown)}."
+    return "Invalid arguments."
+
+
 def _coerce_kwargs(wf: "WhitelistedFunction", kwargs: dict[str, Any]) -> None:
     """Coerces kwargs in place against wf.param_types — every plain scalar
     parameter whitelist() recognized at decoration time. A key not present
@@ -256,7 +283,9 @@ def _coerce_kwargs(wf: "WhitelistedFunction", kwargs: dict[str, Any]) -> None:
         try:
             coerced = arc.codec.validate(kwargs[pname], type=ptype, strict=False)
         except arc.codec.CodecError as exc:
-            raise arc.codec.CodecError(f"parameter '{pname}': {exc}") from exc
+            error = arc.codec.CodecError(f"parameter '{pname}': {exc}")
+            error.parameter, error.expected = pname, _type_name(ptype)
+            raise error from exc
         kwargs[pname] = _attach_server_timezone_if_naive(coerced)
 
 
@@ -501,7 +530,7 @@ class WhitelistingMixin:
         wf = self._whitelisted.get(name)
         if wf is None:
             raise RelayError(
-                f"no whitelisted function named '{name}'", status=404, code="not_found"
+                f"no whitelisted function named '{name}'", status=404, code="not_found", public="Not found."
             )
         result = await wf.fn(**kwargs)
         if isinstance(result, RelayStream):
@@ -604,6 +633,7 @@ class WhitelistingMixin:
             Response,
             StreamResponse,
         )  # only imported when gateway is actually present
+        from gateway.errors import describe_validation, error_body, invalid_value_message
 
         def authorize(request: Any) -> None:
             """Raise HTTPError 403 unless this request's caller may call `wf`. Only the identity is read, never the body,
@@ -628,21 +658,18 @@ class WhitelistingMixin:
             else:
                 authorized = bool((caller_roles | {"Guest"}) & set(wf.roles))
             if not authorized:
-                if identity is None and not self._kernel.has("authn") and set(wf.roles) - {"Guest"}:
-                    # Distinguishable from an ordinary wrong-role denial —
-                    # the caller didn't lack a role, there's structurally no
-                    # way for ANY caller to ever satisfy this endpoint right
-                    # now, because nothing can authenticate anyone.
-                    raise HTTPError(
-                        403,
-                        {
-                            "error": "forbidden",
-                            "detail": "authentication is required for this endpoint, but no authn plugin is installed",
-                        },
-                    )
-                raise HTTPError(
-                    403, {"error": "forbidden", "detail": f"requires role(s) {wf.roles}"}
+                # What the endpoint needs goes to the log only: a caller is told whether to sign in
+                # or that they may not, never which role would have worked or what is installed.
+                status = 401 if identity is None else 403
+                _logger.warning(
+                    "%s for whitelisted function %r: requires role(s) %s%s [request %s]",
+                    status,
+                    wf.name,
+                    wf.roles,
+                    "" if self._kernel.has("authn") else " (no authn plugin is installed)",
+                    getattr(request, "request_id", None),
                 )
+                raise HTTPError(status, error_body(status))
 
         async def handler(request: Any) -> Any:
             # request.identity is None whenever authn isn't installed, or a
@@ -671,15 +698,14 @@ class WhitelistingMixin:
             except HTTPError:
                 raise  # e.g. 413 for a body over the JSON ceiling: not a malformed body
             except Exception as exc:
-                raise HTTPError(422, {"error": "invalid JSON body", "detail": str(exc)}) from exc
+                _logger.warning("400 for %r: body is not JSON: %s [request %s]", wf.name, exc, request_id)
+                raise HTTPError(400, error_body(400, "The request body is not valid JSON.", "invalid_json")) from exc
             # A JSON body that decodes to a list/string/number/etc. isn't
             # spreadable as **kwargs at all — reject it as a client mistake
             # (422) here, rather than letting it become a bare TypeError
             # below that would otherwise escape as an unstructured 500.
             if not isinstance(body, dict):
-                raise HTTPError(
-                    422, {"error": "JSON body must be an object", "detail": type(body).__name__}
-                )
+                raise HTTPError(422, error_body(422, "The request body must be a JSON object."))
             # Query-string args first (the natural way to call a GET),
             # then the body on top (only ever present for methods that
             # conventionally carry one) — so a GET with no body works from
@@ -739,8 +765,9 @@ class WhitelistingMixin:
                 try:
                     payload = _build_payload(wf, kwargs)
                 except arc.codec.CodecError as exc:
+                    _logger.warning("400 for %r: %s [request %s]", wf.name, exc, request_id)
                     raise HTTPError(
-                        400, {"error": "invalid arguments", "detail": str(exc)}
+                        400, error_body(400, describe_validation(str(exc)), "invalid_arguments")
                     ) from exc
                 kwargs = {
                     wf.payload_param: payload,
@@ -755,9 +782,9 @@ class WhitelistingMixin:
                     # inside wf.fn.
                     _coerce_kwargs(wf, kwargs)
                 except arc.codec.CodecError as exc:
-                    raise HTTPError(
-                        400, {"error": "invalid arguments", "detail": str(exc)}
-                    ) from exc
+                    _logger.warning("400 for %r: %s [request %s]", wf.name, exc, request_id)
+                    message = invalid_value_message(exc.parameter, exc.expected)
+                    raise HTTPError(400, error_body(400, message, "invalid_arguments")) from exc
             try:
                 # Bind (never call) against the real signature first — this
                 # is where a body with missing/unexpected/mistyped keys
@@ -768,7 +795,9 @@ class WhitelistingMixin:
                 # can produce this specific 400, the real call below cannot.
                 wf.signature.bind(**kwargs)
             except TypeError as exc:
-                raise HTTPError(400, {"error": "invalid arguments", "detail": str(exc)}) from exc
+                _logger.warning("400 for %r: %s [request %s]", wf.name, exc, request_id)
+                message = _describe_bind_failure(wf.signature, kwargs)
+                raise HTTPError(400, error_body(400, message, "invalid_arguments")) from exc
             # Ambient "who/which request" for everything downstream of this
             # call — hooks, nested writes, and (deliberately, unlike every
             # other contextvar here) any background job enqueued during it.
@@ -811,6 +840,10 @@ class WhitelistingMixin:
                 with _span_cm:
                     result = await wf.fn(**kwargs)
             except RelayError as exc:
+                if exc.public_message != exc.message:
+                    # an internal fault, or a detail the caller must not see: the gateway answers it
+                    # from the exception's own attributes and logs the full message
+                    raise
                 body = {**(exc.extra or {}), "error": exc.message, "code": exc.code}
                 raise HTTPError(exc.status, body) from exc
             finally:

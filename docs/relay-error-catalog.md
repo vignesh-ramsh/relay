@@ -1,9 +1,8 @@
 # Relay — error catalog (proposal for review)
 
 Every error a caller can meet over HTTP, with the status code, a short
-machine `code`, and the generic message the caller would see. Nothing here is
-implemented yet. The five decisions below are settled; the individual rows are
-still open for review and will be built exactly as they end up here.
+machine `code`, and the generic message the caller sees. **Implemented.** The
+"Today" column is what the caller saw before.
 
 **The rule behind every row**
 
@@ -14,8 +13,8 @@ still open for review and will be built exactly as they end up here.
    they sent), cut to 64 characters.
 3. The full detail (what the code says today) always goes to the **server
    log**, tagged with the request id, so a developer can still find the cause.
-4. Every error carries the request id (`X-Request-ID` header, and
-   `request_id` in the body for 5xx) so a user can quote it to support.
+4. Every error carries the request id (`X-Request-ID` header and
+   `request_id` in the body) so a user can quote it to support.
 
 **Body shape.** Most of ARC already answers `{"error": "<sentence>", "code": "<slug>"}`
 (everything raised through `arc.relay.throw()`, which includes authn and the
@@ -133,7 +132,7 @@ write recursion deeper than 10 (E80 below), a hook that re-saves its own row.
 
 | ID | Scenario | Status | `code` | Message | Today |
 |---|---|---|---|---|---|
-| E80 | Anything unexpected (a bug, write recursion, a failed query) | 500 | `internal_error` | Something went wrong on our side. Reference: `<request_id>`. | 500 `internal server error`, no reference |
+| E80 | Anything unexpected (a bug, write recursion, a failed query) | 500 | `internal_error` | Something went wrong on our side. | 500 `internal server error`, no reference |
 | E81 | Database connection pool full | 503 + `Retry-After` | `unavailable` | The server is busy. Try again shortly. | 503, `the server is busy — retry shortly` |
 | E82 | Database unreachable | 503 + `Retry-After` | `unavailable` | The service is temporarily unavailable. Try again shortly. | 503, fixed text (already generic) |
 | E83 | Handler ran past its time limit and was cancelled | 504 | `timeout` | The request took too long. Try again. | 504, `gateway timeout` + `timeout_seconds` |
@@ -160,19 +159,23 @@ already explain the cause and the fix, which is what a developer needs.
 The wording clean-up I suggested earlier for those (jargon like "bounded first
 cut", the long `known:` lists in a terminal) can ride along if you want it.
 
-## How I would build it, once you have signed off the rows
+## How it works
 
-1. **One mapping point** in whitelisting: `QueryError`, pgdb `ValidationError`
-   and the lock/transaction `RelayError`s are turned into the status, `code`
-   and message from this catalog. The original text is logged first.
-2. **Whitelisting's own HTTP errors** (E01, E02, E10–E16) are rewritten to the
-   `{"error", "code"}` shape; gateway's (E17–E22, E83) get a `code` added.
-3. **`save()` stale id** raises a 404 `RelayError` (E32).
-4. **E80** gets the request id in the body and the header.
-5. Tests: one per row above, asserting status, `code`, the exact message, and
-   that none of the internals (column list, role list, table name, UUID,
-   lock name, Python message) appears in the body.
-6. Update `arc-relay.MD` and the Method Guide's error section to match.
+- An exception carries `http_status`, `http_code` and `public_message`
+  (`QueryError`, pgdb's `ValidationError`, `RelayError`). The gateway turns
+  those into the answer and logs `str(exc)`; anything else is a 500.
+- The gateway adds `code` (if missing) and `request_id` to every error body
+  in one place (`gateway/errors.py`).
+- The admin UI and the sign-in page show the request id beside the message.
+- Messages written with `arc.relay.throw()` across admin, authn and filer are
+  full sentences. Every "no such record" uses `not_found`, and every "not
+  signed in" uses `unauthorized`.
 
-The admin UI reads `error` as the sentence already, so it keeps working; I
-will check each admin view that shows an error after the change.
+## Not covered
+
+- A value of the wrong type that only the database rejects (for example
+  `"abc"` for a number column, or a bad UUID as a row id) is still a 500.
+- Import row reports keep the database's full message for each failed row, so
+  the file can be corrected.
+- Schema builder and settings screens (Superuser only) still show the
+  server's own reason for refusing a change.

@@ -177,14 +177,14 @@ rolls back.
 try:
     await arc.relay.save("document", {"id": doc_id, "status": "Approved"}, lock=True)
 except arc.relay.RelayError as e:
-    if e.code == "row_locked":      # status 409 — nothing was written
+    if e.code == "busy":            # status 409 — nothing was written
         ...                          # "someone else is editing this document, try again"
 ```
 
 Running out of time, or being refused with `lock_timeout=0`, raises
-`RelayError(status=409, code="row_locked")`. Over HTTP that is a normal 409
-response. If Postgres breaks a deadlock against this write it is a 409 with
-`code="deadlock"`. Both mean *nothing was written and trying again is
+`RelayError(status=409, code="busy")`. Over HTTP that is a normal 409
+response. If Postgres breaks a deadlock against this write it is the same 409
+`busy`. Both mean *nothing was written and trying again is
 safe.*
 
 Things worth knowing:
@@ -202,7 +202,7 @@ Things worth knowing:
   with or without `lock=True`. The limit exists because such a write on a
   row the outer write has already changed would wait for the outer write,
   which is waiting for it — something Postgres cannot detect as a
-  deadlock. Instead it fails with a 409 `row_locked`. Writes that are not
+  deadlock. Instead it fails with a 409 `busy`. Writes that are not
   inside another write have no such limit.
 - **It lasts exactly as long as the write.** There is no "release" call:
   commit or rollback (or the process dying) frees it. Keep slow work — an
@@ -242,7 +242,7 @@ Same `skip_hooks`/`skip_before_delete`/`skip_after_delete`/
 row is locked before any hook runs, so a delete never races a save that is
 changing the same row — it waits (up to `relay_lock_timeout_seconds`, 5 by
 default), its `before_delete` hook sees the row as that save left it, and
-running out of time is a 409 `row_locked` with nothing deleted.
+running out of time is a 409 `busy` with nothing deleted.
 
 ```python
 await arc.relay.delete("document", doc_id, lock=True)              # wait up to 5s
@@ -305,7 +305,7 @@ are read, and stays locked until the batch commits or rolls back. The
 locks are taken in id order in one statement, so two overlapping batches
 can never deadlock each other, and ONE wait limit covers the whole lock
 step (not each row). If any row can't be had in time, the **whole batch**
-fails with a 409 `row_locked` and nothing is written, the same
+fails with a 409 `busy` and nothing is written, the same
 all-or-nothing contract as everything else here. Rows the batch inserts
 have nothing to lock.
 
@@ -327,7 +327,7 @@ await arc.relay.delete_many("employee", [id1, id2, id3])
 row in `ids` is locked together, in id order, before any hook runs and
 before the old rows are read, and stays locked until the batch commits or
 rolls back. One wait limit covers the whole lock step. If any row can't be
-had in time the **whole batch** fails with a 409 `row_locked` and nothing is
+had in time the **whole batch** fails with a 409 `busy` and nothing is
 deleted. An id with no row locks nothing.
 
 ```python
@@ -967,6 +967,10 @@ pretends a real write happened when it didn't.
   anyone until `authn` is installed (relay warns you about this with
   `kernel.advise()` at boot, it doesn't fail boot over it).
 
+A refused caller gets **401** `unauthorized` when nobody is signed in and
+**403** `forbidden` when the signed-in caller lacks the role. Neither names
+the roles the endpoint wants; those go to the server log (§11.5).
+
 ### 5.6 `await arc.relay.call(name, **kwargs)`
 
 **What it does:** Invokes a whitelisted function directly, in-process — no
@@ -1475,7 +1479,7 @@ lease, so a crashed holder eventually releases it, across every process.
 **Without `redix`:** a plain `asyncio.Lock` — only protects concurrent
 tasks in the SAME process (two separate worker processes can both "hold" a
 same-named lock at once). A caller waits at most `timeout` seconds for it
-and then gets `RelayError(status=409, code="lock_timeout")`; `timeout=0`
+and then gets `RelayError(status=409, code="busy")`; `timeout=0`
 means do not wait at all.
 
 **Either way, a task cannot take a lock it already holds:** asking for the
@@ -1504,7 +1508,9 @@ if ctx.doc.salary < 0:
 
 Works identically whether or not Gateway is involved:
 - Reached via HTTP → automatically becomes a proper HTTP error response
-  with that `status` code and a JSON body naming `message`/`code`.
+  with that `status` and a `{"error", "code", "request_id"}` body (§11.5).
+  The message is shown to the caller exactly as written, so say what the
+  person did wrong, not what the code saw.
 - Called directly (CLI, hook, background job) → it's just a normal Python
   exception the caller can catch: `except arc.relay.RelayError:`.
 
@@ -1515,12 +1521,14 @@ doesn't make sense against the real schema — an unknown column, a bad
 operator, too many `order_by` fields, a `match_on` that matched more than
 one row for `save()`, `save()`/`save_many()`'s `allow_insert=False` or
 `allow_update=False` blocking a branch that would otherwise have fired,
-and so on. Always the CALLER's mistake to fix — a
-plain `ValueError` subclass, not a `RelayError` (so it's never
-auto-converted into an HTTP response the way `RelayError` is — an
-unhandled `QueryError` reaching Gateway becomes a generic 500, on purpose,
-because "your filter dict is malformed" is a bug in the calling code, not
-a business rule to report nicely to an end user).
+and so on. It is a plain `ValueError` subclass, not a `RelayError`.
+
+`str(exc)` is the developer's message and lists what was expected (the
+known columns, the allowed operators). Over HTTP the caller is told only
+the short `public_message`, with `http_status` and `http_code` (§11.5); the
+full text is logged at ERROR with the request id. A mistake only a
+developer can make (`lock_timeout` without `lock=True`) has no public
+answer and is a plain 500.
 
 ### 11.2a Exception and shape classes on `arc.relay`
 
@@ -1546,6 +1554,35 @@ use — `"redix"` or `"in-process fallback"` for cache/locks, `"lineup
 (TaskIQ + Redis)"` or `"in-process fallback"` for background jobs. A
 fallback shows as a warning, since it isn't shared between workers.
 
+### 11.5 What an HTTP caller sees
+
+Every error answer has the same shape, and carries no internals:
+
+```json
+{"error": "Unknown column 'departmnet'.", "code": "invalid_query", "request_id": "4a67173152…"}
+```
+
+`error` is a sentence for a person, `code` a slug for a program, and
+`request_id` (also the `X-Request-ID` header) finds the full detail in the
+server log. A Superuser additionally gets a `detail` with the traceback on a
+500 (`gateway_debug_roles`).
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `invalid_json`, `invalid_arguments`, `invalid_query` | Bad body, bad or missing argument, bad filter/field/sort/page |
+| 401 | `unauthorized` | Not signed in |
+| 403 | `forbidden` | Signed in, but not allowed |
+| 404 | `not_found` | No such URL or record (including `save()` with a stale id) |
+| 409 | `duplicate`, `in_use`, `busy`, `ambiguous`, `not_allowed` | The data or another write refuses it |
+| 413, 415, 422 | `payload_too_large`, `unsupported_media_type`, `invalid_body` | The request itself |
+| 422 | `required`, `invalid_value`, `invalid_reference` | pgdb refused a value |
+| 429, 503, 504 | `rate_limited`, `unavailable`, `maintenance`, `timeout` | Capacity |
+| 500 | `internal_error` | A fault on the server; the message is always the same |
+
+Your own exception can answer this way too: give it `http_status`,
+`http_code` and `public_message`. Anything without them is a 500. The full
+list of messages is in [relay-error-catalog.md](relay-error-catalog.md).
+
 ---
 
 ## 12. Settings Relay Declares
@@ -1554,7 +1591,7 @@ fallback shows as a warning, since it isn't shared between workers.
 |-------------------------------|---------|---------------------|
 | `relay_list_default_limit`    | 20      | Row cap for `list()`/`list_page()` when you don't pass `limit` |
 | `relay_list_max_limit`        | 1000    | Hard ceiling on any explicit `limit` you DO pass |
-| `relay_lock_timeout_seconds`  | 5.0     | How long `save(lock=True)` waits for a row another write holds before failing with a 409 `row_locked` (0 = never wait; a call's own `lock_timeout` overrides it). Also the most any `new_transaction=True` write started inside another write waits for a row lock |
+| `relay_lock_timeout_seconds`  | 5.0     | How long `save(lock=True)` waits for a row another write holds before failing with a 409 `busy` (0 = never wait; a call's own `lock_timeout` overrides it). Also the most any `new_transaction=True` write started inside another write waits for a row lock |
 | `job_log_retention_days`      | 60      | How long `_job_log` rows are kept before pruning |
 | `relay_job_timeout_seconds`   | 1800    | The longest one job that relay runs itself (no `lineup`) may run; it is then cancelled and recorded as failed, so a stuck job can't hold a database connection forever. 0 = no limit. A task's own `timeout=` overrides it; with `lineup`, `lineup_job_timeout_seconds` applies instead (§8.2) |
 | `trash_retention_days`        | 90      | How long `_trash` snapshots of deleted rows are kept (0 = forever) — §8.5 |
@@ -1779,7 +1816,7 @@ site.
   along; from the CLI, a routine or a script, never): awaiting an
   `enqueue()` Task inside the write that queued it raises `RuntimeError`
   (§8.1); a `new_transaction=True` write inside another write waits at most
-  `relay_lock_timeout_seconds` for a row lock, then 409 `row_locked` (§2.1);
+  `relay_lock_timeout_seconds` for a row lock, then 409 `busy` (§2.1);
   `arc.relay.lock()` refuses a lock the same task already holds, and its
   in-process fallback enforces `timeout` (§10.2). Tests:
   `tests/test_hang_guards.py`.

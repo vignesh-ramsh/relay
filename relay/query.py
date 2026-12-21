@@ -37,6 +37,7 @@ Scope, stated plainly (not an oversight list — a boundary):
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -101,10 +102,36 @@ SchemaLookup = Callable[[str], TableSchema]
 class QueryError(ValueError):
     """A caller's filters/fields/order_by/aggregates don't make sense
     against the schema — an unknown table/column/operator, a malformed
-    operator value, a bound exceeded. Always the caller's mistake to fix —
-    a plain ValueError subclass, not a RelayError (relay/__init__.py's
-    whitelist() error handling only converts RelayError into an HTTP
-    response)."""
+    operator value, a bound exceeded. Always the caller's mistake to fix.
+
+    `str(exc)` is the full developer message (it lists the known columns).
+    Over HTTP the gateway answers `http_status` with `public_message`, which
+    names nothing the caller did not send, and logs the full message.
+    `status=None` is for a mistake only a developer can make: a plain 500."""
+
+    http_log_level = logging.ERROR
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        public: str = "Invalid query.",
+        status: int | None = 400,
+        code: str = "invalid_query",
+    ) -> None:
+        super().__init__(message)
+        self.public_message = public
+        self.http_status = status
+        self.http_code = code
+
+
+def quoted(name: Any) -> str:
+    """A name the caller sent, safe to echo back to them."""
+    return f"'{str(name)[:64]}'"
+
+
+def unknown_columns(names: list) -> str:
+    return f"Unknown column{'s' if len(names) > 1 else ''} {', '.join(quoted(n) for n in names)}."
 
 
 @dataclass(frozen=True)
@@ -155,12 +182,14 @@ def _check_alias(alias: str, what: str) -> str:
     if not isinstance(alias, str) or not _ALIAS_RE.match(alias):
         raise QueryError(
             f"{what}: alias {alias!r} must be a plain identifier (letters, digits, "
-            f"underscores; not starting with a digit)."
+            f"underscores; not starting with a digit).",
+            public="Invalid 'fields'.",
         )
     if len(alias) > MAX_IDENTIFIER_LENGTH:
         raise QueryError(
             f"{what}: the name {alias!r} is longer than {MAX_IDENTIFIER_LENGTH} characters — "
-            f"give it a shorter alias."
+            f"give it a shorter alias.",
+            public="Invalid 'fields'.",
         )
     return alias
 
@@ -195,7 +224,8 @@ def plan_fields(fields: list[Any]) -> list[OutCol]:
             if isinstance(item, (tuple, list)):
                 if len(item) != 2 or not all(isinstance(p, str) for p in item):
                     raise QueryError(
-                        f"a field given as a pair must be (column, alias) with two strings, got {item!r}."
+                        f"a field given as a pair must be (column, alias) with two strings, got {item!r}.",
+                        public="Invalid 'fields'.",
                     )
                 column, alias = item
                 _check_alias(alias, f"field '{column}'")
@@ -209,14 +239,16 @@ def _register(plan: list[OutCol], seen: tuple[dict, dict], out: OutCol) -> None:
     if len(out.sql_alias) > MAX_IDENTIFIER_LENGTH:
         raise QueryError(
             f"the output name {out.sql_alias!r} is longer than {MAX_IDENTIFIER_LENGTH} "
-            f"characters — give '{out.source}' a shorter alias."
+            f"characters — give '{out.source}' a shorter alias.",
+            public="Invalid 'fields'.",
         )
     top, inner = seen  # top: key -> (source, is_block); inner: (block, key) -> source
 
     def clash(other: str) -> QueryError:
         return QueryError(
             f"fields produce the output key '{out.key}' twice ({other} and {out.source}) — "
-            f"give one of them a different alias."
+            f"give one of them a different alias.",
+            public="Invalid 'fields'.",
         )
 
     if out.block is None:
@@ -281,7 +313,8 @@ def parse_filters(
         raise QueryError(
             f"filters must be a dict such as {{'status': 'Active'}}, got "
             f"{type(filters).__name__} {filters!r} — if you meant to pass fields, "
-            f"they go in the fields position, after the filters."
+            f"they go in the fields position, after the filters.",
+            public="Invalid 'filters'.",
         )
     if not filters:
         return [], []
@@ -293,7 +326,8 @@ def parse_filters(
     unknown = [k for k in filters if k not in columns]
     if unknown:
         raise QueryError(
-            f"unknown column(s) {unknown} on table '{schema.table}' (known: {sorted(columns)})."
+            f"unknown column(s) {unknown} on table '{schema.table}' (known: {sorted(columns)}).",
+            public=unknown_columns(unknown),
         )
 
     parsed: ParsedFilters = []
@@ -304,33 +338,38 @@ def parse_filters(
                 raise QueryError(
                     f"filter for '{name}' must have exactly one operator, got {list(raw)} — "
                     f"the engine doesn't support combining operators on one field (or OR/NOT "
-                    f"grouping across fields) in this bounded first cut."
+                    f"grouping across fields) in this bounded first cut.",
+                    public=f"Only one filter operator is allowed per field ({quoted(name)}).",
                 )
             ((op, value),) = raw.items()
         else:
             op, value = "eq", raw
         if op not in _ALL_OPS:
             raise QueryError(
-                f"filter '{name}': unknown operator '{op}' — expected one of {sorted(_ALL_OPS)}."
+                f"filter '{name}': unknown operator '{op}' — expected one of {sorted(_ALL_OPS)}.",
+                public=f"Unknown filter operator {quoted(op)}.",
             )
         if op == "range" and (not isinstance(value, (list, tuple)) or len(value) != 2):
             raise QueryError(
-                f"filter '{name}': 'range' requires a 2-element [min, max] list, got {value!r}."
+                f"filter '{name}': 'range' requires a 2-element [min, max] list, got {value!r}.",
+                public=f"Invalid value for filter {quoted(name)}.",
             )
         if op in _SET_OPS and not isinstance(value, (list, tuple)):
-            raise QueryError(f"filter '{name}': '{op}' requires a list of values, got {value!r}.")
+            raise QueryError(f"filter '{name}': '{op}' requires a list of values, got {value!r}.", public=f"Invalid value for filter {quoted(name)}.")
         if op in _LIKE_OPS:
             if not isinstance(value, str):
-                raise QueryError(f"filter '{name}': '{op}' requires a string pattern, got {value!r}.")
+                raise QueryError(f"filter '{name}': '{op}' requires a string pattern, got {value!r}.", public=f"Invalid value for filter {quoted(name)}.")
             if len(value) > MAX_LIKE_PATTERN_LENGTH:
                 raise QueryError(
-                    f"filter '{name}': '{op}' pattern exceeds {MAX_LIKE_PATTERN_LENGTH} characters."
+                    f"filter '{name}': '{op}' pattern exceeds {MAX_LIKE_PATTERN_LENGTH} characters.",
+                    public="The search pattern is too long.",
                 )
             wildcards = value.count("%") + value.count("_")
             if wildcards > MAX_LIKE_WILDCARDS:
                 raise QueryError(
                     f"filter '{name}': '{op}' pattern has {wildcards} wildcards, "
-                    f"more than {MAX_LIKE_WILDCARDS} allowed."
+                    f"more than {MAX_LIKE_WILDCARDS} allowed.",
+                    public="The search pattern has too many wildcards.",
                 )
         parsed.append((field, op, value))
 
@@ -338,21 +377,25 @@ def parse_filters(
     if any_of_raw is not None:
         if not isinstance(any_of_raw, (list, tuple)) or not any_of_raw:
             raise QueryError(
-                f"'{ANY_OF_KEY}' must be a non-empty list of filter dicts, got {any_of_raw!r}."
+                f"'{ANY_OF_KEY}' must be a non-empty list of filter dicts, got {any_of_raw!r}.",
+                public="Invalid 'any_of' filter.",
             )
         if len(any_of_raw) > MAX_ANY_OF_BRANCHES:
             raise QueryError(
                 f"'{ANY_OF_KEY}' supports at most {MAX_ANY_OF_BRANCHES} branches, "
-                f"got {len(any_of_raw)}."
+                f"got {len(any_of_raw)}.",
+                public="Invalid 'any_of' filter.",
             )
         for branch in any_of_raw:
             if not isinstance(branch, dict) or not branch:
                 raise QueryError(
-                    f"each '{ANY_OF_KEY}' branch must be a non-empty filter dict, got {branch!r}."
+                    f"each '{ANY_OF_KEY}' branch must be a non-empty filter dict, got {branch!r}.",
+                    public="Invalid 'any_of' filter.",
                 )
             if ANY_OF_KEY in branch:
                 raise QueryError(
-                    f"'{ANY_OF_KEY}' cannot be nested inside another '{ANY_OF_KEY}' branch."
+                    f"'{ANY_OF_KEY}' cannot be nested inside another '{ANY_OF_KEY}' branch.",
+                    public="Invalid 'any_of' filter.",
                 )
             branch_parsed, _ = parse_filters(schema, branch)
             any_of_branches.append(branch_parsed)
@@ -447,11 +490,13 @@ def render_order_by(table: str, schema: TableSchema, order_by: list[str]) -> str
     if not isinstance(order_by, (list, tuple)):
         raise QueryError(
             f"order_by must be a list of column names such as ['-created_at'], got "
-            f"{type(order_by).__name__} {order_by!r}."
+            f"{type(order_by).__name__} {order_by!r}.",
+            public="Invalid 'order_by'.",
         )
     if len(order_by) > MAX_ORDER_FIELDS:
         raise QueryError(
-            f"order_by supports at most {MAX_ORDER_FIELDS} fields, got {len(order_by)}."
+            f"order_by supports at most {MAX_ORDER_FIELDS} fields, got {len(order_by)}.",
+            public="Too many sort fields.",
         )
     columns = schema.columns_by_name
     parts = []
@@ -460,7 +505,8 @@ def render_order_by(table: str, schema: TableSchema, order_by: list[str]) -> str
         name = raw[1:] if desc else raw
         if name not in columns:
             raise QueryError(
-                f"unknown column '{name}' in order_by on table '{table}' (known: {sorted(columns)})."
+                f"unknown column '{name}' in order_by on table '{table}' (known: {sorted(columns)}).",
+                public=unknown_columns([name]),
             )
         parts.append(f'"{table}"."{name}" {"DESC" if desc else "ASC"}')
     return ", ".join(parts)
@@ -469,10 +515,11 @@ def render_order_by(table: str, schema: TableSchema, order_by: list[str]) -> str
 def _validate_limit_offset(limit: int | None, offset: int) -> None:
     if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit < 0):
         raise QueryError(
-            f"limit must be a non-negative integer or None (fetch all), got {limit!r}."
+            f"limit must be a non-negative integer or None (fetch all), got {limit!r}.",
+            public="Invalid 'limit'.",
         )
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-        raise QueryError(f"offset must be a non-negative integer, got {offset!r}.")
+        raise QueryError(f"offset must be a non-negative integer, got {offset!r}.", public="Invalid 'offset'.")
 
 
 def build_select(
@@ -508,14 +555,16 @@ def build_select(
         raise QueryError(
             f"table '{table}': 'fields' must be a non-empty list naming exactly the "
             f"columns you want — 'SELECT *' (fields=None or fields=[]) is not allowed. "
-            f"Known columns: {sorted(own_columns)}."
+            f"Known columns: {sorted(own_columns)}.",
+            public="Select at least one field.",
         )
 
     if not isinstance(fields, (list, tuple)):
         raise QueryError(
             f"table '{table}': 'fields' must be a list of column names such as ['full_name'], got "
             f"{type(fields).__name__} {fields!r} — if that is a filter dict, filters come before "
-            f"fields: get(table, filters, fields)."
+            f"fields: get(table, filters, fields).",
+            public="Invalid 'fields'.",
         )
     plan = plan_fields(fields)
     select_parts: list[str] = []
@@ -525,7 +574,8 @@ def build_select(
         if out.ref_field is None:
             if out.column not in own_columns:
                 raise QueryError(
-                    f"unknown column '{out.column}' on table '{table}' (known: {sorted(own_columns)})."
+                    f"unknown column '{out.column}' on table '{table}' (known: {sorted(own_columns)}).",
+                    public=unknown_columns([out.column]),
                 )
             select_parts.append(f'"{table}"."{out.column}" AS "{out.sql_alias}"')
             continue
@@ -536,11 +586,12 @@ def build_select(
             if ref_field is None or ref_field.type != "REFERENCE":
                 raise QueryError(
                     f"arc.relay.resolve('{out.ref_field}', ...): '{out.ref_field}' is not a "
-                    f"REFERENCE field on table '{table}'."
+                    f"REFERENCE field on table '{table}'.",
+                    public=f"Invalid reference field {quoted(out.ref_field)}.",
                 )
             ref = ref_columns.get((table, out.ref_field))
             if ref is None:  # defensive — every REFERENCE field always has one, see resolve_ref_columns
-                raise QueryError(f"'{out.ref_field}' on table '{table}' has no resolvable target.")
+                raise QueryError(f"'{out.ref_field}' on table '{table}' has no resolvable target.", public=f"Invalid reference field {quoted(out.ref_field)}.")
             target_schema = schema_lookup(ref.table)  # raises pgdb.SchemaError if somehow missing
             target_columns = target_schema.columns_by_name
             wanted = [o.column for o in plan if o.ref_field == out.ref_field]
@@ -548,7 +599,8 @@ def build_select(
             if unknown:
                 raise QueryError(
                     f"arc.relay.resolve('{out.ref_field}', ...): unknown column(s) {unknown} "
-                    f"on table '{ref.table}' (known: {sorted(target_columns)})."
+                    f"on table '{ref.table}' (known: {sorted(target_columns)}).",
+                    public=f"Invalid reference field {quoted(out.ref_field)}.",
                 )
             join_parts.append(
                 f'LEFT JOIN "{ref.table}" AS "{out.ref_field}" '
@@ -609,17 +661,19 @@ def build_aggregate(
     ref_columns: RefColumns,
 ) -> tuple[str, list[Any]]:
     if not aggregates:
-        raise QueryError("aggregate() requires at least one entry in `aggregates`.")
+        raise QueryError("aggregate() requires at least one entry in `aggregates`.", public="Invalid aggregate.")
     if len(aggregates) > MAX_AGGREGATES:
         raise QueryError(
-            f"aggregate() supports at most {MAX_AGGREGATES} aggregates, got {len(aggregates)}."
+            f"aggregate() supports at most {MAX_AGGREGATES} aggregates, got {len(aggregates)}.",
+            public="Invalid aggregate.",
         )
     columns = schema.columns_by_name
     group_by = group_by or []
     unknown_group = [g for g in group_by if g not in columns]
     if unknown_group:
         raise QueryError(
-            f"unknown column(s) {unknown_group} in group_by on table '{table}' (known: {sorted(columns)})."
+            f"unknown column(s) {unknown_group} in group_by on table '{table}' (known: {sorted(columns)}).",
+            public=unknown_columns(unknown_group),
         )
 
     select_parts = [f'"{g}"' for g in group_by]
@@ -632,25 +686,29 @@ def build_aggregate(
         if not isinstance(alias, str) or not alias.isidentifier():
             raise QueryError(
                 f"aggregate alias {alias!r} must be a plain identifier "
-                f"(letters, digits, underscores; not starting with a digit)."
+                f"(letters, digits, underscores; not starting with a digit).",
+                public="Invalid aggregate.",
             )
         if not isinstance(spec, (list, tuple)) or len(spec) != 2:
             raise QueryError(
-                f"aggregate '{alias}': expected a (function, field) pair, got {spec!r}."
+                f"aggregate '{alias}': expected a (function, field) pair, got {spec!r}.",
+                public="Invalid aggregate.",
             )
         fn, field_name = spec
         if fn not in _AGG_FNS:
             raise QueryError(
-                f"aggregate '{alias}': unknown function '{fn}' — expected one of {sorted(_AGG_FNS)}."
+                f"aggregate '{alias}': unknown function '{fn}' — expected one of {sorted(_AGG_FNS)}.",
+                public="Invalid aggregate.",
             )
         if field_name == "*":
             if fn != "count":
-                raise QueryError(f"aggregate '{alias}': '*' is only valid with 'count'.")
+                raise QueryError(f"aggregate '{alias}': '*' is only valid with 'count'.", public="Invalid aggregate.")
             select_parts.append(f'{fn}(*) AS "{alias}"')
             continue
         if field_name not in columns:
             raise QueryError(
-                f"aggregate '{alias}': unknown column '{field_name}' on table '{table}'."
+                f"aggregate '{alias}': unknown column '{field_name}' on table '{table}'.",
+                public=unknown_columns([field_name]),
             )
         select_parts.append(f'{fn}("{field_name}") AS "{alias}"')
 

@@ -1,7 +1,7 @@
 """Three waits that could never end now fail fast instead.
 
 1. Awaiting the Task from enqueue() inside the write that queued it raises RuntimeError.
-2. A new_transaction=True write, started from a hook, on a row the outer write already changed: 409 row_locked
+2. A new_transaction=True write, started from a hook, on a row the outer write already changed: 409 busy
    after the lock timeout (needs a scratch PostgreSQL in ARC_TEST_PG_DSN; skipped otherwise — this test creates
    and drops the table `t_hang`).
 3. arc.relay.lock(): taking a lock the same task already holds raises RuntimeError, and without redix the
@@ -122,7 +122,7 @@ def test_local_lock_timeout_is_enforced():
         with pytest.raises(RelayError) as waited:
             async with relay.lock("busy", timeout=0.2):
                 pass
-        assert waited.value.status == 409 and waited.value.code == "lock_timeout"
+        assert waited.value.status == 409 and waited.value.code == "busy"
         assert 0.15 < time.monotonic() - started < 2
 
         with pytest.raises(RelayError, match="right now"):
@@ -206,7 +206,7 @@ def test_new_transaction_write_on_the_outer_writes_row_fails_instead_of_hanging(
             started = time.monotonic()
             with pytest.raises(RelayError) as refused:
                 await asyncio.wait_for(relay.save("t_hang", {"id": row_id, "title": "second"}), 10)
-            assert refused.value.status == 409 and refused.value.code == "row_locked"
+            assert refused.value.status == 409 and refused.value.code == "busy"
             assert time.monotonic() - started < 3
 
             relay._hooks.clear()

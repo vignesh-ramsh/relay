@@ -36,6 +36,8 @@ _held_locks: ContextVar[frozenset[tuple[str, asyncio.Task | None]]] = ContextVar
 )
 
 
+_BUSY_ACTION = "This action is already in progress. Try again in a moment."
+
 class CacheLockMixin:
     # Set by RelayProvider.__init__ — see relay/__init__.py for the full
     # reasoning behind each of these.
@@ -164,13 +166,15 @@ class CacheLockMixin:
                     raise RelayError(
                         f"lock {name!r} is held by someone else and was not released within {timeout:g}s — try again.",
                         status=409,
-                        code="lock_timeout",
+                        code="busy",
+                        public=_BUSY_ACTION,
                     ) from None
             elif lock.locked():
                 raise RelayError(
                     f"lock {name!r} is held by someone else right now — try again.",
                     status=409,
-                    code="lock_timeout",
+                    code="busy",
+                    public=_BUSY_ACTION,
                 )
             else:
                 await lock.acquire()

@@ -82,12 +82,14 @@ class CrudMixin:
         None given with lock=True means the relay_lock_timeout_seconds setting."""
         if lock_timeout is not None and not lock:
             raise query.QueryError(
-                f"{caller}(): lock_timeout only means something together with lock=True."
+                f"{caller}(): lock_timeout only means something together with lock=True.",
+                status=None,
             )
         if lock_timeout is not None and lock_timeout < 0:
             raise query.QueryError(
                 f"{caller}(): lock_timeout cannot be negative (got {lock_timeout!r}); "
-                f"use 0 for 'do not wait at all'."
+                f"use 0 for 'do not wait at all'.",
+                status=None,
             )
         if not lock:
             return None
@@ -210,13 +212,15 @@ class CrudMixin:
         if len(matches) > 1:
             raise query.QueryError(
                 f"save(): match_on {filters} matched more than one row on '{table}' — "
-                f"save() only ever affects exactly one row; use save_many() for a bulk match."
+                f"save() only ever affects exactly one row; use save_many() for a bulk match.",
+                public="More than one record matches. Nothing was changed.", status=409, code="ambiguous",
             )
         if matches:
             if not allow_update:
                 raise query.QueryError(
                     f"save(): match_on {filters} matched an existing row on '{table}', but "
-                    f"allow_update=False — refusing to update it."
+                    f"allow_update=False — refusing to update it.",
+                    public="This record can't be updated.", status=409, code="not_allowed",
                 )
             payload = {k: v for k, v in data.items() if k not in match_on}
             return await self._update(
@@ -230,7 +234,8 @@ class CrudMixin:
         if not allow_insert:
             raise query.QueryError(
                 f"save(): match_on {filters} matched no existing row on '{table}', but "
-                f"allow_insert=False — refusing to insert a new one."
+                f"allow_insert=False — refusing to insert a new one.",
+                public="This record can't be created.", status=409, code="not_allowed",
             )
         # The insert MUST happen while any lock the caller took is still
         # held — it used to sit after this block, so the lock was released
@@ -349,7 +354,8 @@ class CrudMixin:
         if not allow_insert and not allow_update:
             raise query.QueryError(
                 "save(): allow_insert and allow_update cannot both be False — "
-                "at least one must stay True for this call to ever succeed."
+                "at least one must stay True for this call to ever succeed.",
+                status=None,
             )
         row_lock_timeout = self._resolve_row_lock("save", lock, lock_timeout)
         skip = _resolve_skip_events(
@@ -366,7 +372,8 @@ class CrudMixin:
                 if not allow_update:
                     raise query.QueryError(
                         f"save(): '{table}' has allow_update=False, but an explicit id "
-                        f"always means update — omit the id (or use match_on) to insert instead."
+                        f"always means update — omit the id (or use match_on) to insert instead.",
+                        public="This record can't be updated.", status=409, code="not_allowed",
                     )
                 payload = {k: v for k, v in data.items() if k != "id"}
                 updated = await self._update(
@@ -380,7 +387,8 @@ class CrudMixin:
                 if updated is None:
                     raise query.QueryError(
                         f"save(): no row on '{table}' with id {data['id']!r} — an explicit id "
-                        f"always means update; to insert, omit the id (or use match_on)."
+                        f"always means update; to insert, omit the id (or use match_on).",
+                        public="Record not found.", status=404, code="not_found",
                     )
                 return updated
 
@@ -420,7 +428,8 @@ class CrudMixin:
             if not allow_insert:
                 raise query.QueryError(
                     f"save(): '{table}' has allow_insert=False, and no id/match_on was given "
-                    f"to update by — nothing to update, and inserting is not allowed."
+                    f"to update by — nothing to update, and inserting is not allowed.",
+                    public="This record can't be created.", status=409, code="not_allowed",
                 )
             payload = {k: v for k, v in data.items() if k != "id"}
             return await self._insert(table, payload, by=by, new_transaction=new_transaction)
@@ -669,7 +678,8 @@ class CrudMixin:
         if not allow_insert and not allow_update:
             raise query.QueryError(
                 "save_many(): allow_insert and allow_update cannot both be False — "
-                "at least one must stay True for this call to ever succeed."
+                "at least one must stay True for this call to ever succeed.",
+                status=None,
             )
         row_lock_timeout = self._resolve_row_lock("save_many", lock, lock_timeout)
         skip = _resolve_skip_events(
@@ -788,7 +798,8 @@ class CrudMixin:
                                     if limit is not None and len(matches) > limit:
                                         raise query.QueryError(
                                             f"save_many(): match_on {filters} matched more than "
-                                            f"limit={limit} row(s) on '{table}'."
+                                            f"limit={limit} row(s) on '{table}'.",
+                                            public="More than one record matches. Nothing was changed.", status=409, code="ambiguous",
                                         )
                                     if matches:
                                         data = {k: v for k, v in row.items() if k not in match_on}
@@ -812,13 +823,15 @@ class CrudMixin:
                                 raise query.QueryError(
                                     f"save_many(): allow_insert=False, but at least one row on "
                                     f"'{table}' would have been inserted (no id, and no match_on "
-                                    f"hit) — refusing the whole batch."
+                                    f"hit) — refusing the whole batch.",
+                                    public="This record can't be created.", status=409, code="not_allowed",
                                 )
                             if not allow_update and any(kind == "update" for kind, _rid, _data in resolved):
                                 raise query.QueryError(
                                     f"save_many(): allow_update=False, but at least one row on "
                                     f"'{table}' would have been updated (id given, or match_on "
-                                    f"matched an existing row) — refusing the whole batch."
+                                    f"matched an existing row) — refusing the whole batch.",
+                                    public="This record can't be updated.", status=409, code="not_allowed",
                                 )
 
                             if row_lock_timeout is not None:

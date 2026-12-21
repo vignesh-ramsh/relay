@@ -45,6 +45,8 @@ _SQLSTATE_LOCK_NOT_AVAILABLE = "55P03"  # NOWAIT refused, or lock_timeout ran ou
 _SQLSTATE_DEADLOCK = "40P01"
 
 
+_BUSY_ROW = "This record is being changed by someone else. Try again in a moment."
+
 class TransactionsMixin:
     # Set by RelayProvider.__init__ — see relay/__init__.py for the full
     # reasoning behind this.
@@ -124,13 +126,15 @@ class TransactionsMixin:
                 raise RelayError(
                     f"'{table}' {what} is being changed by someone else right now — try again in a moment.",
                     status=409,
-                    code="row_locked",
+                    code="busy",
+                    public=_BUSY_ROW,
                 ) from exc
             if sqlstate == _SQLSTATE_DEADLOCK:
                 raise RelayError(
                     f"'{table}' {what} was in a deadlock with another write; this write was cancelled — try again.",
                     status=409,
-                    code="deadlock",
+                    code="busy",
+                    public=_BUSY_ROW,
                 ) from exc
             raise
 
@@ -153,6 +157,7 @@ class TransactionsMixin:
                 f"on itself, directly or indirectly, with no base case that stops it.",
                 status=500,
                 code="write_recursion_limit",
+                internal=True,
             )
         depth_token = _write_depth.set(depth + 1)
         # A new_transaction write started from inside another write runs on its own connection. If it
@@ -176,7 +181,8 @@ class TransactionsMixin:
                             "is still changing (often the very write whose hook started it) — it was "
                             "cancelled; leave out new_transaction=True for that row, or try again.",
                             status=409,
-                            code="row_locked",
+                            code="busy",
+                            public=_BUSY_ROW,
                         ) from exc
                     raise
                 finally:

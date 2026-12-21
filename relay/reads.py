@@ -108,7 +108,8 @@ class ReadsMixin:
             raise query.QueryError(
                 f"limit {limit} exceeds the maximum of {self._list_max_limit} allowed "
                 f"(see the '{RELAY_LIST_MAX_LIMIT_KEY}' setting) — pass limit=None if "
-                f"you genuinely need every matching row."
+                f"you genuinely need every matching row.",
+                public=f"The requested page size is too large (maximum: {self._list_max_limit}).",
             )
         return limit
 
@@ -132,7 +133,8 @@ class ReadsMixin:
         raise query.QueryError(
             f"{caller}(): the second argument must be a filter dict such as {{'employee_code': 'E001'}} "
             f"or a row id (a string/UUID), got {type(filters).__name__} {filters!r}. The order is "
-            f"{caller}(table, filters, fields) — if that is the fields list, it belongs in third place."
+            f"{caller}(table, filters, fields) — if that is the fields list, it belongs in third place.",
+            public="Invalid 'filters'.",
         )
 
     async def get(
@@ -448,14 +450,16 @@ class ReadsMixin:
         if not isinstance(subfields, (list, tuple)) or not subfields:
             raise query.QueryError(
                 f"arc.relay.resolve('{field}', ...): subfields must be a non-empty list of column "
-                f"names or (column, alias) pairs, got {subfields!r}."
+                f"names or (column, alias) pairs, got {subfields!r}.",
+                public=f"Invalid reference field {query.quoted(field)}.",
             )
         for sf in subfields:
             if not (isinstance(sf, str) or (isinstance(sf, (tuple, list)) and len(sf) == 2
                                               and all(isinstance(p, str) for p in sf))):
                 raise query.QueryError(
                     f"arc.relay.resolve('{field}', ...): each subfield must be a column name or a "
-                    f"(column, alias) pair, got {sf!r}."
+                    f"(column, alias) pair, got {sf!r}.",
+                    public=f"Invalid reference field {query.quoted(field)}.",
                 )
         return query.Resolve(field=field, subfields=tuple(subfields), flat=bool(flat))
 
