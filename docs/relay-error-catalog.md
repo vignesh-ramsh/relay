@@ -113,6 +113,11 @@ user can actually cause, so it is the most valuable row set to get right.
 | E63 | Value not one of the allowed options | 422 | `invalid_value` | `status` is not an allowed value. | 500 (lists every option) |
 | E64 | Points at a record that doesn't exist (reference/foreign key) | 422 | `invalid_reference` | The selected `department` does not exist. | 500 |
 | E65 | Delete blocked because other records use it | 409 | `in_use` | This record can't be deleted because other records depend on it. | 500 |
+| E72 | Text longer than the column holds | 422 | `invalid_value` | `full_name` is too long (maximum: 140 characters). | 500 (a bulk update cut the text short and reported success) |
+| E73 | Number outside the column's range | 422 | `invalid_value` | `qty` is too large. / `qty` is too small. | 500 |
+| E74 | Value of the wrong kind for the column | 422 | `invalid_value` | `born` is not a valid date. (also: whole number, number, time, date and time, ID, text value) / `data` is not valid JSON. / `active` must be true or false. The admin console answers the same. | 500 |
+| E75 | Text containing a NUL character | 422 | `invalid_value` | `name` contains a character that can't be saved. | 500 |
+| E76 | A value only the database refuses: a filter operand, a row id | 422 | `invalid_value` | A value has the wrong format. / A value is too long. / A number is too large. | 500 |
 | E66 | Unknown field in the data being saved | 400 | `invalid_arguments` | Unknown field: `foo`. | 500 |
 | E67 | `save(match_on=…)` matched more than one record | 409 | `ambiguous` | More than one record matches. Nothing was changed. | 500 |
 | E68 | Write refused by `allow_insert=False` / `allow_update=False` | 409 | `not_allowed` | This record can't be created. / This record can't be updated. | 500 |
@@ -173,8 +178,8 @@ cut", the long `known:` lists in a terminal) can ride along if you want it.
 
 ## Not covered
 
-- A value of the wrong type that only the database rejects (for example
-  `"abc"` for a number column, or a bad UUID as a row id) is still a 500.
+- A wrong value in a filter or a row id is a 422 that doesn't name the column.
+- Values inside a JSON column are not checked.
 - Import row reports keep the database's full message for each failed row, so
   the file can be corrected.
 - Schema builder and settings screens (Superuser only) still show the

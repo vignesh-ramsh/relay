@@ -249,3 +249,18 @@ async def test_errors_raised_inside_a_function(error, status, code, message):
 async def test_the_developer_message_is_still_on_the_exception():
     error = validation.friendly_unique_error(_UniqueViolation(), table="employee_master")
     assert "employee_master" in str(error) and "a@example.test" in str(error)
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        ("x" * 11, "'name' is too long (maximum: 10 characters)."),
+        (5, "'name' is not a valid text value."),
+    ],
+)
+async def test_a_value_the_column_cannot_hold_is_422_and_names_only_that_column(value, message):
+    async def save() -> dict:
+        validation.validate_storage("employee_master", {"name": "VARCHAR(10)", "salary_band": "TEXT"}, {"name": value})
+        return {}
+
+    await check(app(save), 422, "invalid_value", message)
