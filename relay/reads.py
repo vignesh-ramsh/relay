@@ -116,7 +116,7 @@ class ReadsMixin:
         self,
         table: str,
         key: UUID | str | dict[str, Any],
-        fields: list[str | query.Resolve | FieldResolver] | None = None,
+        fields: list[str | tuple[str, str] | query.Resolve | FieldResolver] | None = None,
         *,
         new_transaction: bool = False,
     ) -> dict | None:
@@ -152,7 +152,7 @@ class ReadsMixin:
         table: str,
         *,
         filters: dict[str, Any] | None = None,
-        fields: list[str | query.Resolve | FieldResolver] | None = None,
+        fields: list[str | tuple[str, str] | query.Resolve | FieldResolver] | None = None,
         order_by: list[str] | None = None,
         limit: int | None = _UNSET_LIMIT,
         offset: int = 0,
@@ -185,7 +185,7 @@ class ReadsMixin:
         table: str,
         *,
         filters: dict[str, Any] | None,
-        fields: list[str | query.Resolve | FieldResolver] | None,
+        fields: list[str | tuple[str, str] | query.Resolve | FieldResolver] | None,
         order_by: list[str] | None,
         limit: int | None,
         offset: int,
@@ -207,34 +207,41 @@ class ReadsMixin:
         )
         async with self._connection(new_transaction=new_transaction) as conn:
             rows = await conn.fetch(sql, *params)
-        shaped = [self._shape_row(dict(r), fields) for r in rows]
+        shaped = self._shape_rows(rows, fields)
         await self._resolve_fields(shaped, fields)
         return shaped
 
     @staticmethod
-    def _shape_row(flat: dict, fields: list[str | query.Resolve | FieldResolver]) -> dict:
-        """Re-nests each arc.relay.resolve(...) entry's flat
-        "field.subfield" column aliases back into row[field] = {subfield:
-        value, ...}; a FieldResolver entry (e.g. arc.filer.url(...)) passes
-        its raw column value through unchanged here — _resolve_fields
-        overwrites it with the resolved value afterward. Everything else
-        (plain column names) passes through as a top-level key. `fields`
-        is always a real, non-empty list by the time this runs —
-        query.build_select already rejects None/[] before either caller
-        (_select/list_page) reaches this call."""
-        out: dict[str, Any] = {}
-        for item in fields:
-            if isinstance(item, query.Resolve):
-                out[item.field] = {sf: flat.get(f"{item.field}.{sf}") for sf in item.subfields}
-            elif isinstance(item, FieldResolver):
-                out[item.field] = flat.get(item.field)
-            else:
-                out[item] = flat.get(item)
-        return out
+    def _shape_rows(rows: list, fields: list[str | tuple[str, str] | query.Resolve | FieldResolver]) -> list[dict]:
+        """Turns fetched rows into the result dicts, following the same
+        query.plan_fields(fields) plan build_select used for the SQL: every
+        column was already selected under its final key, so a list with no
+        nested (flat=False) resolve() is just a copy of each row; otherwise
+        the nested ones are gathered into their block. The plan is worked out
+        once per query, never per row. A FieldResolver entry passes its raw
+        column value through unchanged here — _resolve_fields overwrites it
+        afterwards."""
+        plan = query.plan_fields(fields)
+        if all(out.block is None for out in plan):
+            return [dict(r) for r in rows]
+        steps = [(out.sql_alias, out.key, out.block) for out in plan]
+        shaped = []
+        for r in rows:
+            row: dict[str, Any] = {}
+            for sql_alias, key, block in steps:
+                if block is None:
+                    row[key] = r[sql_alias]
+                else:
+                    inner = row.get(block)
+                    if inner is None:
+                        inner = row[block] = {}
+                    inner[key] = r[sql_alias]
+            shaped.append(row)
+        return shaped
 
     @staticmethod
     async def _resolve_fields(
-        rows: list[dict], fields: list[str | query.Resolve | FieldResolver]
+        rows: list[dict], fields: list[str | tuple[str, str] | query.Resolve | FieldResolver]
     ) -> None:
         """Applies every FieldResolver marker in `fields`, in place. Each
         resolver's prepare() runs exactly ONCE per query — regardless of
@@ -289,7 +296,7 @@ class ReadsMixin:
         table: str,
         *,
         filters: dict[str, Any] | None = None,
-        fields: list[str | query.Resolve | FieldResolver] | None = None,
+        fields: list[str | tuple[str, str] | query.Resolve | FieldResolver] | None = None,
         order_by: list[str] | None = None,
         limit: int | None = _UNSET_LIMIT,
         offset: int = 0,
@@ -359,7 +366,7 @@ class ReadsMixin:
         async with self._connection(new_transaction=new_transaction) as conn:
             rows = await conn.fetch(select_sql, *select_params)
             total = await conn.fetchval(count_sql, *count_params)
-        shaped = [self._shape_row(dict(r), fields) for r in rows]
+        shaped = self._shape_rows(rows, fields)
         await self._resolve_fields(shaped, fields)
         return shaped, total
 
@@ -391,13 +398,36 @@ class ReadsMixin:
             return rows[0] if rows else {}
         return rows
 
-    def resolve(self, field: str, subfields: list[str]) -> query.Resolve:
+    def resolve(
+        self, field: str, subfields: list[str | tuple[str, str]], *, flat: bool = True
+    ) -> query.Resolve:
         """Use inside a `fields=[...]` list to pull named columns off a
-        REFERENCE field's related row, one hop, e.g.
-        `fields=["full_name", arc.relay.resolve("department", ["dept_name", "code"])]`.
-        Not a join through filters/order_by — those stay local-column-only
-        on purpose (see query.py's module docstring)."""
-        return query.Resolve(field=field, subfields=tuple(subfields))
+        REFERENCE field's related row, one hop. Each entry of `subfields` is
+        a column name, or a (column, alias) pair to name its result key.
+
+            fields=["full_name", arc.relay.resolve("department", ["dept_name", "code"])]
+            # flat=True (default):  {"full_name": ..., "department_dept_name": ..., "department_code": ...}
+            arc.relay.resolve("department", [("dept_name", "department"), ("code", "dept_code")])
+            # aliases are the whole key:  {"department": ..., "dept_code": ...}
+            arc.relay.resolve("department", ["dept_name", "code"], flat=False)
+            # nested:  {"department": {"dept_name": ..., "code": ...}}
+
+        Two columns that would end up under the same key raise QueryError —
+        give one an alias. Not a join through filters/order_by — those stay
+        local-column-only on purpose (see query.py's module docstring)."""
+        if not isinstance(subfields, (list, tuple)) or not subfields:
+            raise query.QueryError(
+                f"arc.relay.resolve('{field}', ...): subfields must be a non-empty list of column "
+                f"names or (column, alias) pairs, got {subfields!r}."
+            )
+        for sf in subfields:
+            if not (isinstance(sf, str) or (isinstance(sf, (tuple, list)) and len(sf) == 2
+                                              and all(isinstance(p, str) for p in sf))):
+                raise query.QueryError(
+                    f"arc.relay.resolve('{field}', ...): each subfield must be a column name or a "
+                    f"(column, alias) pair, got {sf!r}."
+                )
+        return query.Resolve(field=field, subfields=tuple(subfields), flat=bool(flat))
 
     async def sql(self, statement: str, *params: Any, new_transaction: bool = False) -> list[dict]:
         """The raw-SQL escape hatch (docs/arc.MD §3.4) for the ~20% of

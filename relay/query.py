@@ -37,6 +37,7 @@ Scope, stated plainly (not an oversight list — a boundary):
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -108,15 +109,131 @@ class QueryError(ValueError):
 
 @dataclass(frozen=True)
 class Resolve:
-    """Built by arc.relay.resolve(field, subfields) — a marker placed inside
-    a `fields=[...]` list telling the engine to LEFT JOIN through a
-    REFERENCE field and pull specific columns off the related row, nested
-    under `field` in the result: row["department"] = {"dept_name": ..., ...}.
+    """Built by arc.relay.resolve(field, subfields, flat=True) — a marker
+    placed inside a `fields=[...]` list telling the engine to LEFT JOIN
+    through a REFERENCE field and pull specific columns off the related row.
+
+    `subfields` entries are a column name or a (column, alias) pair.
+    flat=True (the default): each one becomes its own top-level key —
+    `<field>_<column>` ("department_dept_name"), or exactly the alias when
+    one is given. flat=False: they nest under `field`, row["department"] =
+    {"dept_name": ..., ...}, the alias (or column name) being the inner key.
     One hop only — `field` must itself be a plain column name on the base
     table, never another Resolve or a dotted path."""
 
     field: str
-    subfields: tuple[str, ...]
+    subfields: tuple[tuple[str, str | None], ...]
+    flat: bool = True
+
+    def __post_init__(self) -> None:
+        normalized = tuple(
+            (sf, None) if isinstance(sf, str) else (sf[0], sf[1]) for sf in self.subfields
+        )
+        object.__setattr__(self, "subfields", normalized)
+
+
+_ALIAS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+MAX_IDENTIFIER_LENGTH = 63  # Postgres silently truncates longer identifiers
+
+
+@dataclass(frozen=True)
+class OutCol:
+    """One selected column of a `fields` list, validated: where it comes
+    from, the SQL alias it is selected under, and where it lands in the
+    result row — top-level `key` (block=None) or `key` inside the nested
+    dict `block`."""
+
+    source: str  # "employee.employee_code" — for error messages only
+    column: str  # the real column name
+    ref_field: str | None  # the REFERENCE field it is joined through; None = a column of the base table
+    sql_alias: str
+    key: str  # result key (top-level when block is None, else key inside `block`)
+    block: str | None = None
+
+
+def _check_alias(alias: str, what: str) -> str:
+    if not isinstance(alias, str) or not _ALIAS_RE.match(alias):
+        raise QueryError(
+            f"{what}: alias {alias!r} must be a plain identifier (letters, digits, "
+            f"underscores; not starting with a digit)."
+        )
+    if len(alias) > MAX_IDENTIFIER_LENGTH:
+        raise QueryError(
+            f"{what}: the name {alias!r} is longer than {MAX_IDENTIFIER_LENGTH} characters — "
+            f"give it a shorter alias."
+        )
+    return alias
+
+
+def plan_fields(fields: list[Any]) -> list[OutCol]:
+    """Validates a `fields` list's OUTPUT side (aliases, name collisions) and
+    returns one OutCol per distinct selected column, in order. Pure — it does
+    not look at any schema (build_select checks columns exist). Both
+    build_select (the SQL) and the row shaper read this same plan, so what is
+    selected and how it is named can never disagree."""
+    plan: list[OutCol] = []
+    seen: tuple[dict, dict] = ({}, {})
+    for item in fields:
+        if isinstance(item, Resolve):
+            for column, alias in item.subfields:
+                if alias is not None:
+                    _check_alias(alias, f"arc.relay.resolve('{item.field}', ...)")
+                if item.flat:
+                    key = alias or f"{item.field}_{column}"
+                    out = OutCol(
+                        f"{item.field}.{column}", column, item.field, key, key, None
+                    )
+                else:
+                    key = alias or column
+                    out = OutCol(
+                        f"{item.field}.{column}", column, item.field, f"{item.field}.{key}", key, item.field
+                    )
+                _register(plan, seen, out)
+        elif isinstance(item, FieldResolver):
+            _register(plan, seen, OutCol(item.field, item.field, None, item.field, item.field, None))
+        else:
+            if isinstance(item, (tuple, list)):
+                if len(item) != 2 or not all(isinstance(p, str) for p in item):
+                    raise QueryError(
+                        f"a field given as a pair must be (column, alias) with two strings, got {item!r}."
+                    )
+                column, alias = item
+                _check_alias(alias, f"field '{column}'")
+            else:
+                column, alias = item, item
+            _register(plan, seen, OutCol(column, column, None, alias, alias, None))
+    return plan
+
+
+def _register(plan: list[OutCol], seen: tuple[dict, dict], out: OutCol) -> None:
+    if len(out.sql_alias) > MAX_IDENTIFIER_LENGTH:
+        raise QueryError(
+            f"the output name {out.sql_alias!r} is longer than {MAX_IDENTIFIER_LENGTH} "
+            f"characters — give '{out.source}' a shorter alias."
+        )
+    top, inner = seen  # top: key -> (source, is_block); inner: (block, key) -> source
+
+    def clash(other: str) -> QueryError:
+        return QueryError(
+            f"fields produce the output key '{out.key}' twice ({other} and {out.source}) — "
+            f"give one of them a different alias."
+        )
+
+    if out.block is None:
+        if out.key in top:
+            source, is_block = top[out.key]
+            if not is_block and source == out.source:
+                return  # the same column listed twice: harmless, selected once
+            raise clash(source)
+        top[out.key] = (out.source, False)
+    else:
+        if out.block in top and not top[out.block][1]:
+            raise clash(top[out.block][0])
+        if (out.block, out.key) in inner:
+            raise clash(inner[(out.block, out.key)])
+        top.setdefault(out.block, (out.source, True))
+        inner[(out.block, out.key)] = out.source
+    plan.append(out)
 
 
 def _escape_like(value: str) -> str:
@@ -352,7 +469,7 @@ def build_select(
     schema: TableSchema,
     *,
     filters: dict[str, Any] | None,
-    fields: list[str | Resolve | FieldResolver] | None,
+    fields: list[str | tuple[str, str] | Resolve | FieldResolver] | None,
     order_by: list[str] | None,
     limit: int | None,
     offset: int,
@@ -383,56 +500,45 @@ def build_select(
             f"Known columns: {sorted(own_columns)}."
         )
 
+    plan = plan_fields(fields)
     select_parts: list[str] = []
     join_parts: list[str] = []
-    seen_aliases: set[str] = set()
-    for item in fields:
-        if isinstance(item, Resolve):
-            ref_field = own_columns.get(item.field)
+    checked_refs: set[str] = set()
+    for out in plan:
+        if out.ref_field is None:
+            if out.column not in own_columns:
+                raise QueryError(
+                    f"unknown column '{out.column}' on table '{table}' (known: {sorted(own_columns)})."
+                )
+            select_parts.append(f'"{table}"."{out.column}" AS "{out.sql_alias}"')
+            continue
+        # A column pulled through arc.relay.resolve(): the join is validated and
+        # added once per REFERENCE field, however many of its columns are asked for.
+        if out.ref_field not in checked_refs:
+            ref_field = own_columns.get(out.ref_field)
             if ref_field is None or ref_field.type != "REFERENCE":
                 raise QueryError(
-                    f"arc.relay.resolve('{item.field}', ...): '{item.field}' is not a "
+                    f"arc.relay.resolve('{out.ref_field}', ...): '{out.ref_field}' is not a "
                     f"REFERENCE field on table '{table}'."
                 )
-            ref = ref_columns.get((table, item.field))
-            if (
-                ref is None
-            ):  # defensive — every REFERENCE field always has one, see resolve_ref_columns
-                raise QueryError(f"'{item.field}' on table '{table}' has no resolvable target.")
-            target_schema = schema_lookup(
-                ref.table
-            )  # raises pgdb.SchemaError if somehow missing
+            ref = ref_columns.get((table, out.ref_field))
+            if ref is None:  # defensive — every REFERENCE field always has one, see resolve_ref_columns
+                raise QueryError(f"'{out.ref_field}' on table '{table}' has no resolvable target.")
+            target_schema = schema_lookup(ref.table)  # raises pgdb.SchemaError if somehow missing
             target_columns = target_schema.columns_by_name
-            unknown = [sf for sf in item.subfields if sf not in target_columns]
+            wanted = [o.column for o in plan if o.ref_field == out.ref_field]
+            unknown = [sf for sf in wanted if sf not in target_columns]
             if unknown:
                 raise QueryError(
-                    f"arc.relay.resolve('{item.field}', ...): unknown column(s) {unknown} "
+                    f"arc.relay.resolve('{out.ref_field}', ...): unknown column(s) {unknown} "
                     f"on table '{ref.table}' (known: {sorted(target_columns)})."
                 )
-            alias = item.field
-            if alias not in seen_aliases:
-                join_parts.append(
-                    f'LEFT JOIN "{ref.table}" AS "{alias}" ON "{alias}"."{ref.column}" = "{table}"."{item.field}"'
-                )
-                seen_aliases.add(alias)
-            for sf in item.subfields:
-                select_parts.append(f'"{alias}"."{sf}" AS "{alias}.{sf}"')
-        elif isinstance(item, FieldResolver):
-            # Selected exactly like a plain column — the resolver only
-            # changes what happens to the value AFTER the fetch (see
-            # relay.resolvers / RelayProvider._resolve_fields), not how
-            # it's read out of SQL.
-            if item.field not in own_columns:
-                raise QueryError(
-                    f"unknown column '{item.field}' on table '{table}' (known: {sorted(own_columns)})."
-                )
-            select_parts.append(f'"{table}"."{item.field}" AS "{item.field}"')
-        else:
-            if item not in own_columns:
-                raise QueryError(
-                    f"unknown column '{item}' on table '{table}' (known: {sorted(own_columns)})."
-                )
-            select_parts.append(f'"{table}"."{item}" AS "{item}"')
+            join_parts.append(
+                f'LEFT JOIN "{ref.table}" AS "{out.ref_field}" '
+                f'ON "{out.ref_field}"."{ref.column}" = "{table}"."{out.ref_field}"'
+            )
+            checked_refs.add(out.ref_field)
+        select_parts.append(f'"{out.ref_field}"."{out.column}" AS "{out.sql_alias}"')
 
     parsed_filters, any_of_branches = parse_filters(schema, filters)
     where_sql, params = render_where(table, parsed_filters, any_of_branches, ref_columns, start=1)

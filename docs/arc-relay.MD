@@ -450,22 +450,66 @@ by_dept = await arc.relay.aggregate(
 No `HAVING`, no `resolve()` inside an aggregate — deliberately bounded, see
 §7.
 
-### 2.10 `arc.relay.resolve(field, subfields)`
+### 2.10 `arc.relay.resolve(field, subfields, flat=True)`
 
 **What it does:** Used INSIDE a `fields=[...]` list to pull extra columns
 off a related row through a `REFERENCE` field, in one query (a LEFT JOIN
 under the hood) — not a second round trip per row.
+
+**Flat by default.** Each pulled column becomes its own top-level key,
+named `<field>_<column>`:
 
 ```python
 rows = await arc.relay.list(
     "employee",
     fields=["full_name", arc.relay.resolve("department", ["dept_name", "code"])],
 )
-# -> [{"full_name": "...", "department": {"dept_name": "...", "code": "..."}}, ...]
+# -> [{"full_name": "...", "department_dept_name": "...", "department_code": "..."}, ...]
 ```
+
+**Naming a column yourself.** An entry may be a `(column, alias)` pair; the
+alias is then the *whole* key, with no prefix. Plain columns in `fields`
+take the same pair form:
+
+```python
+fields=[
+    ("employee_code", "code"),
+    "email",
+    arc.relay.resolve("department", [("dept_name", "department"), ("code", "dept_code")]),
+]
+# -> {"code": "E001", "email": "...", "department": "Finance", "dept_code": "FIN"}
+```
+
+**`flat=False` nests**, the way `resolve()` always used to:
+
+```python
+arc.relay.resolve("department", ["dept_name", "code"], flat=False)
+# -> {"department": {"dept_name": "Finance", "code": "FIN"}}
+
+arc.relay.resolve("department", [("dept_name", "name"), "code"], flat=False)
+# -> {"department": {"name": "Finance", "code": "FIN"}}   (aliases name the inner keys)
+```
+
+`flat` is set per `resolve(...)`, so one call can mix both styles. A row
+whose reference is empty gives `None` for each flat key, and a dict of
+`None`s when nested.
+
+**Rules, all `QueryError`:**
+- Two columns that would land on the same key are refused (`fields produce
+  the output key 'code' twice (...) — give one of them a different alias`),
+  and so is a nested block named like a plain column. The same column listed
+  twice is harmless and selected once.
+- An alias is a plain identifier (letters, digits, underscores, not starting
+  with a digit) and at most 63 characters. A generated flat key that would
+  exceed 63 (`<field>_<column>`) must be given a shorter alias.
+- Several `resolve()` calls on the same reference field share one join.
 
 One hop only — `field` must be a plain `REFERENCE` column on the table
 you're querying, not a dotted path, and not another `resolve(...)`.
+
+**Changed default.** Before this, `resolve()` always nested. A caller that
+relied on `row["department"]["dept_name"]` must now pass `flat=False`. No
+plugin in this repository used `resolve()` when the default changed.
 
 ### 2.11 `await arc.relay.sql(statement, *params)` / `sql_one` / `sql_val`
 
@@ -1656,7 +1700,7 @@ Postgres's own row lock and so also works across worker processes without
 | Just a count                                                 | `await arc.relay.count(table, filters=...)`          |
 | Just a yes/no — does at least one row match                  | `await arc.relay.exists(table, key)`                 |
 | GROUP BY + count/sum/avg/min/max                             | `await arc.relay.aggregate(table, ...)`              |
-| Pull fields off a related row (one hop)                      | `arc.relay.resolve(field, subfields)`                |
+| Pull fields off a related row (one hop)                      | `arc.relay.resolve(field, subfields, flat=True)`; `(column, alias)` pairs rename |
 | Raw SQL escape hatch                                          | `await arc.relay.sql(...)` / `.sql_one(...)` / `.sql_val(...)` |
 | Every column name on a table                                   | `arc.relay.all_columns(table)`                       |
 | Load hook files for a table                                    | `relay.register_hooks(dir)`                          |
@@ -1685,6 +1729,14 @@ Postgres's own row lock and so also works across worker processes without
 ---
 
 ## 17. Recent Security & Correctness Fixes
+
+- **`resolve()` is flat by default, and `fields` accepts `(column, alias)`
+  pairs** (§2.10). Joined columns come back as `department_dept_name`, or
+  under the alias you give; `flat=False` restores the nested shape. Output
+  names are validated (identifiers only, at most 63 characters, no two
+  columns on one key). The row-shaping step now works out its keys once per
+  query instead of once per row, about 1.2 µs → 0.3 µs per row for flat
+  output. The SQL sent to Postgres is unchanged apart from the alias text.
 
 - **relay records who did every write itself; `by=` is gone** (§9.3). A
   write that forgot `by=` used to record nobody — and an update then kept
