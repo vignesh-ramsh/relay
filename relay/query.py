@@ -277,6 +277,12 @@ def parse_filters(
     function (rejecting a nested `any_of`), so a branch gets exactly the
     same column/operator/value checks a top-level filter dict does — no
     separate, easier-to-drift validation path for the OR case."""
+    if filters is not None and not isinstance(filters, dict):
+        raise QueryError(
+            f"filters must be a dict such as {{'status': 'Active'}}, got "
+            f"{type(filters).__name__} {filters!r} — if you meant to pass fields, "
+            f"they go in the fields position, after the filters."
+        )
     if not filters:
         return [], []
 
@@ -438,6 +444,11 @@ def render_order_by(table: str, schema: TableSchema, order_by: list[str]) -> str
     — order_by only ever names a plain column on the base table, but once
     resolve() has introduced a LEFT JOIN, an unqualified name shared with
     the joined table (id, again, on every table) is ambiguous SQL."""
+    if not isinstance(order_by, (list, tuple)):
+        raise QueryError(
+            f"order_by must be a list of column names such as ['-created_at'], got "
+            f"{type(order_by).__name__} {order_by!r}."
+        )
     if len(order_by) > MAX_ORDER_FIELDS:
         raise QueryError(
             f"order_by supports at most {MAX_ORDER_FIELDS} fields, got {len(order_by)}."
@@ -500,6 +511,12 @@ def build_select(
             f"Known columns: {sorted(own_columns)}."
         )
 
+    if not isinstance(fields, (list, tuple)):
+        raise QueryError(
+            f"table '{table}': 'fields' must be a list of column names such as ['full_name'], got "
+            f"{type(fields).__name__} {fields!r} — if that is a filter dict, filters come before "
+            f"fields: get(table, filters, fields)."
+        )
     plan = plan_fields(fields)
     select_parts: list[str] = []
     join_parts: list[str] = []

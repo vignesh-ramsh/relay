@@ -336,7 +336,7 @@ await arc.relay.delete_many("employee", [id1, id2, id3], lock=True)             
 await arc.relay.delete_many("employee", [id1, id2, id3], lock=True, lock_timeout=0)  # any row taken -> 409 at once
 ```
 
-### 2.5 `await arc.relay.get(table, key, fields)`
+### 2.5 `await arc.relay.get(table, filters, fields)`
 
 **What it does:** Fetch exactly one row.
 
@@ -346,9 +346,23 @@ await arc.relay.delete_many("employee", [id1, id2, id3], lock=True, lock_timeout
 # by id
 employee = await arc.relay.get("employee", employee_id, ["full_name", "email"])
 
-# by any other field(s) — first match
+# by any filter, exactly as list() takes it
 employee = await arc.relay.get("employee", {"employee_code": "E001"}, ["full_name"])
+employee = await arc.relay.get("employee", filters={"employee_code": "E001"}, fields=["full_name"])
 ```
+
+The second argument is called `filters`, the same name every other read uses
+(`list`, `count`, `list_page`, `aggregate`). It takes the same filter dict
+(§7). A bare string/UUID is a shortcut for `{"id": that}`. The order is
+always `(table, filters, fields)`; passing the fields list second raises a
+`QueryError` that says so, instead of a database error.
+
+**If more than one row matches, which one you get is not defined.** `get()`
+sends `LIMIT 1` with no `ORDER BY`, and Postgres then returns whichever
+matching row it reaches first — that can change after an ordinary update of
+any matching row. Filter on a unique field (or the id) when you need one
+specific row; use `list(..., order_by=[...], limit=1)` when you want "the
+newest" or "the first by name".
 
 **Important, easy to trip on:** `fields` is **required** — there's no
 "give me everything" wildcard. You always name exactly the columns you
@@ -538,10 +552,10 @@ next time the schema changes.
 fields = arc.relay.all_columns("employee")
 ```
 
-### 2.13 `await arc.relay.exists(table, key, ...)`
+### 2.13 `await arc.relay.exists(table, filters, ...)`
 
 **What it does:** Answers a plain yes/no — does at least one row match?
-Same `key` shape as `get()` (§2.5): a UUID/str means "by id," a dict means
+Same `filters` shape as `get()` (§2.5): a UUID/str means "by id," a dict means
 the same filter operators `list()`/`count()` take (§7). Built on SQL
 `EXISTS(... LIMIT 1)`, not a fetch-and-check-for-`None` or a
 `count() > 0` — Postgres can stop at the very first match, so this stays
@@ -1645,7 +1659,7 @@ Postgres's own row lock and so also works across worker processes without
 `arc.relay.context().user`.
 
 **"I only need to know if something exists, not fetch it."** →
-`arc.relay.exists(table, key)`.
+`arc.relay.exists(table, filters)`.
 
 **"I need an import that never overwrites existing data."** →
 `arc.relay.save_many(table, rows, match_on=[...], allow_update=False)`.
@@ -1694,11 +1708,11 @@ Postgres's own row lock and so also works across worker processes without
 | Soft-delete one row                                        | `await arc.relay.delete(table, id, ...)`             |
 | Insert/update many rows, one transaction                   | `await arc.relay.save_many(table, rows, ...)`        |
 | Soft-delete many rows, one transaction                     | `await arc.relay.delete_many(table, ids, ...)`       |
-| Fetch exactly one row                                       | `await arc.relay.get(table, key, fields)`            |
+| Fetch exactly one row                                       | `await arc.relay.get(table, filters, fields)`        |
 | Fetch multiple rows                                         | `await arc.relay.list(table, filters=..., fields=...)` |
 | Fetch rows AND a total count                                | `await arc.relay.list_page(table, ...)`              |
 | Just a count                                                 | `await arc.relay.count(table, filters=...)`          |
-| Just a yes/no — does at least one row match                  | `await arc.relay.exists(table, key)`                 |
+| Just a yes/no — does at least one row match                  | `await arc.relay.exists(table, filters)`             |
 | GROUP BY + count/sum/avg/min/max                             | `await arc.relay.aggregate(table, ...)`              |
 | Pull fields off a related row (one hop)                      | `arc.relay.resolve(field, subfields, flat=True)`; `(column, alias)` pairs rename |
 | Raw SQL escape hatch                                          | `await arc.relay.sql(...)` / `.sql_one(...)` / `.sql_val(...)` |
@@ -1729,6 +1743,13 @@ Postgres's own row lock and so also works across worker processes without
 ---
 
 ## 17. Recent Security & Correctness Fixes
+
+- **`get()` and `exists()` take `filters`, not `key`** (§2.5, §2.13) — the
+  name every other read uses. A bare id is still a shortcut. Swapping the
+  filters and fields arguments, or passing a non-dict `filters`, a non-list
+  `fields` or a non-list `order_by`, now raises a `QueryError` naming the
+  mistake; before, a swapped `get()` surfaced as a database
+  `'list' object has no attribute 'bytes'`. The `key=` keyword is gone.
 
 - **`resolve()` is flat by default, and `fields` accepts `(column, alias)`
   pairs** (§2.10). Joined columns come back as `department_dept_name`, or

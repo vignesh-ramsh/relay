@@ -112,17 +112,34 @@ class ReadsMixin:
             )
         return limit
 
+    @staticmethod
+    def _lookup_filters(caller: str, filters: Any) -> dict[str, Any]:
+        """get()/exists() take a filter dict or, as a shortcut, a bare row id."""
+        if isinstance(filters, dict):
+            return filters
+        if isinstance(filters, (str, UUID)):
+            return {"id": filters}
+        raise query.QueryError(
+            f"{caller}(): the second argument must be a filter dict such as {{'employee_code': 'E001'}} "
+            f"or a row id (a string/UUID), got {type(filters).__name__} {filters!r}. The order is "
+            f"{caller}(table, filters, fields) — if that is the fields list, it belongs in third place."
+        )
+
     async def get(
         self,
         table: str,
-        key: UUID | str | dict[str, Any],
+        filters: UUID | str | dict[str, Any],
         fields: list[str | tuple[str, str] | query.Resolve | FieldResolver] | None = None,
         *,
         new_transaction: bool = False,
     ) -> dict | None:
-        """Single row, by id (`key` a UUID/str) or by any other field(s)
-        (`key` a dict of equality filters, first match) — replaces the old
-        separate get()/get_by(). `fields` is the same query-engine-native
+        """Single row. `filters` is the same filter dict list() takes (see
+        the query docs; the first match is returned), or — as a shortcut for
+        the commonest lookup — a bare row id (a UUID/str), meaning
+        {"id": that}. The order is always (table, filters, fields); passing
+        them the other way round raises a QueryError saying so. When
+        several rows match, which one you get is not defined unless the
+        filter pins a single row — filter on a unique field or the id. `fields` is the same query-engine-native
         projection list() takes, including arc.relay.resolve(...) entries
         — REQUIRED, no wildcard (see query.build_select): name the exact
         columns you want, or pass arc.relay.all_columns(table) for the
@@ -134,7 +151,7 @@ class ReadsMixin:
                                  ["full_name", arc.relay.resolve("department", ["dept_name", "code"])])
         """
         self._psqldb.schema(table)  # SchemaError early if unknown, before building anything
-        filters = key if isinstance(key, dict) else {"id": key}
+        filters = self._lookup_filters("get", filters)
         rows = await self._select(
             table,
             filters=filters,
@@ -270,13 +287,13 @@ class ReadsMixin:
     async def exists(
         self,
         table: str,
-        key: UUID | str | dict[str, Any],
+        filters: UUID | str | dict[str, Any],
         *,
         new_transaction: bool = False,
     ) -> bool:
-        """Same lookup shape as get() — `key` a UUID/str means "by id", a
+        """Same lookup shape as get() — `filters` a UUID/str means "by id", a
         dict means the same equality/operator filter dict list()/count()
-        take (get()'s own `filters={"id": key}` sugar, reused here
+        take (get()'s own {"id": ...} shortcut, reused here
         identically) — but answers a yes/no question via SQL
         EXISTS(... LIMIT 1) instead of fetching and materializing a row:
         cheaper on a filter that matches many rows, since Postgres can
@@ -284,7 +301,7 @@ class ReadsMixin:
         deserializing) a whole row's worth of columns just to check it's
         not None."""
         schema = self._psqldb.schema(table)
-        filters = key if isinstance(key, dict) else {"id": key}
+        filters = self._lookup_filters("exists", filters)
         sql, params = query.build_exists(
             table, schema, filters=filters, ref_columns=self._psqldb.ref_columns()
         )
