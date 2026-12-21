@@ -352,17 +352,26 @@ employee = await arc.relay.get("employee", filters={"employee_code": "E001"}, fi
 ```
 
 The second argument is called `filters`, the same name every other read uses
-(`list`, `count`, `list_page`, `aggregate`). It takes the same filter dict
-(§7). A bare string/UUID is a shortcut for `{"id": that}`. The order is
-always `(table, filters, fields)`; passing the fields list second raises a
-`QueryError` that says so, instead of a database error.
+(`list`, `list_page`, `count`, `exists`, `aggregate`). It takes the same
+filter dict (§7). A bare string/UUID is a shortcut for `{"id": that}`.
 
-**If more than one row matches, which one you get is not defined.** `get()`
-sends `LIMIT 1` with no `ORDER BY`, and Postgres then returns whichever
-matching row it reaches first — that can change after an ordinary update of
-any matching row. Filter on a unique field (or the id) when you need one
-specific row; use `list(..., order_by=[...], limit=1)` when you want "the
-newest" or "the first by name".
+**Which row you get when several match.** `get()` always returns the
+**newest** matching row: it sorts by `id` descending before taking the first
+(`ORDER BY id DESC LIMIT 1`). Ids pgdb generates are time-ordered UUIDv7s, so
+the highest id is the most recently created row, and calling `get()` again
+returns the same row even after other rows are edited. (A table whose ids
+were generated some other way, such as random UUIDs, still gets one stable
+answer, but "highest id" no longer means "newest".) This only makes the
+answer repeatable. Filter on a unique field, or the id, when you need one
+particular row. `list()` is different: with no `order_by` it applies no
+order at all (§2.6).
+
+**Argument order.** It is `get(table, filters, fields)`. A call that gives
+them the wrong way round, a list where the filters go and a dict where the
+fields go, is put right automatically, because that combination cannot mean
+anything else. Anything else that is the wrong shape (a missing filters
+argument, a non-list `fields`) raises a `QueryError` that names the right
+order.
 
 **Important, easy to trip on:** `fields` is **required** — there's no
 "give me everything" wildcard. You always name exactly the columns you
@@ -376,9 +385,22 @@ all_fields = arc.relay.all_columns("employee")
 employee = await arc.relay.get("employee", employee_id, all_fields)
 ```
 
-### 2.6 `await arc.relay.list(table, ...)`
+### 2.6 `await arc.relay.list(table, filters, fields, *, ...)`
 
 **What it does:** Fetch multiple rows, with filters/ordering/paging.
+
+`filters` and `fields` are the second and third arguments, so
+`list("employee", {"status": "Active"}, ["full_name"])` works, as does
+naming them. Everything after them (`order_by`, `limit`, `offset`,
+`distinct`, `new_transaction`) must be named. The same holds for
+`list_page`; `count(table, filters)`, `exists(table, filters)` and
+`aggregate(table, filters, *, group_by=..., aggregates=...)` take `filters`
+second too. A list/dict pair in the wrong places is put right, as for `get()`.
+
+**No order unless you ask.** Without `order_by`, `list()` sends no
+`ORDER BY`: the rows can come back in a different order from one call to the
+next, and paging with `limit`/`offset` can then repeat or skip rows. Always
+pass `order_by` when you page.
 
 **When to use it:** Any "give me several rows matching X" read.
 
@@ -1709,7 +1731,7 @@ Postgres's own row lock and so also works across worker processes without
 | Insert/update many rows, one transaction                   | `await arc.relay.save_many(table, rows, ...)`        |
 | Soft-delete many rows, one transaction                     | `await arc.relay.delete_many(table, ids, ...)`       |
 | Fetch exactly one row                                       | `await arc.relay.get(table, filters, fields)`        |
-| Fetch multiple rows                                         | `await arc.relay.list(table, filters=..., fields=...)` |
+| Fetch multiple rows                                         | `await arc.relay.list(table, filters, fields, order_by=...)` |
 | Fetch rows AND a total count                                | `await arc.relay.list_page(table, ...)`              |
 | Just a count                                                 | `await arc.relay.count(table, filters=...)`          |
 | Just a yes/no — does at least one row match                  | `await arc.relay.exists(table, filters)`             |
@@ -1743,6 +1765,12 @@ Postgres's own row lock and so also works across worker processes without
 ---
 
 ## 17. Recent Security & Correctness Fixes
+
+- **`filters` and `fields` are positional** on `get`, `list`, `list_page`
+  (and `filters` on `count`, `exists`, `aggregate`); options stay keyword-only
+  (§2.5, §2.6). **`get()` returns the newest matching row** (`ORDER BY id DESC`)
+  so repeated calls give the same row; before, with several matches the row
+  could change after an unrelated edit. A swapped list/dict pair is put right.
 
 - **`get()` and `exists()` take `filters`, not `key`** (§2.5, §2.13) — the
   name every other read uses. A bare id is still a shortcut. Swapping the

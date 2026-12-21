@@ -113,6 +113,16 @@ class ReadsMixin:
         return limit
 
     @staticmethod
+    def _arrange(filters: Any, fields: Any) -> tuple[Any, Any]:
+        """filters is a dict (or, for get(), an id) and fields is a list, so a call that
+        gives them the wrong way round — a list where the filters go and a dict where the
+        fields go — can only be that mistake, and is put right. Anything else is left alone
+        for the normal checks to report."""
+        if isinstance(filters, (list, tuple)) and isinstance(fields, dict):
+            return fields, filters
+        return filters, fields
+
+    @staticmethod
     def _lookup_filters(caller: str, filters: Any) -> dict[str, Any]:
         """get()/exists() take a filter dict or, as a shortcut, a bare row id."""
         if isinstance(filters, dict):
@@ -151,12 +161,13 @@ class ReadsMixin:
                                  ["full_name", arc.relay.resolve("department", ["dept_name", "code"])])
         """
         self._psqldb.schema(table)  # SchemaError early if unknown, before building anything
+        filters, fields = self._arrange(filters, fields)
         filters = self._lookup_filters("get", filters)
         rows = await self._select(
             table,
             filters=filters,
             fields=fields,
-            order_by=None,
+            order_by=["-id"],  # several matches: always the newest (ids are time-ordered UUIDv7)
             limit=1,
             offset=0,
             distinct=False,
@@ -167,9 +178,9 @@ class ReadsMixin:
     async def list(
         self,
         table: str,
-        *,
         filters: dict[str, Any] | None = None,
         fields: list[str | tuple[str, str] | query.Resolve | FieldResolver] | None = None,
+        *,
         order_by: list[str] | None = None,
         limit: int | None = _UNSET_LIMIT,
         offset: int = 0,
@@ -186,6 +197,7 @@ class ReadsMixin:
         everything that matches `filters`, no cap at all — still
         available, just no longer the default."""
         self._psqldb.schema(table)
+        filters, fields = self._arrange(filters, fields)
         return await self._select(
             table,
             filters=filters,
@@ -275,7 +287,7 @@ class ReadsMixin:
                 row[item.field] = item.resolve(row[item.field], context)
 
     async def count(
-        self, table: str, *, filters: dict[str, Any] | None = None, new_transaction: bool = False
+        self, table: str, filters: dict[str, Any] | None = None, *, new_transaction: bool = False
     ) -> int:
         schema = self._psqldb.schema(table)
         sql, params = query.build_count(
@@ -311,9 +323,9 @@ class ReadsMixin:
     async def list_page(
         self,
         table: str,
-        *,
         filters: dict[str, Any] | None = None,
         fields: list[str | tuple[str, str] | query.Resolve | FieldResolver] | None = None,
+        *,
         order_by: list[str] | None = None,
         limit: int | None = _UNSET_LIMIT,
         offset: int = 0,
@@ -348,6 +360,7 @@ class ReadsMixin:
         only if profiling ever shows the extra round-trip actually
         matters)."""
         schema = self._psqldb.schema(table)
+        filters, fields = self._arrange(filters, fields)
         limit = self._resolve_and_cap_list_limit(limit)
         select_sql, select_params = query.build_select(
             table,
@@ -390,10 +403,10 @@ class ReadsMixin:
     async def aggregate(
         self,
         table: str,
+        filters: dict[str, Any] | None = None,
         *,
         group_by: list[str] | None = None,
         aggregates: dict[str, tuple[str, str]],
-        filters: dict[str, Any] | None = None,
         new_transaction: bool = False,
     ) -> dict | list[dict]:
         """`aggregates` maps output name -> (function, field), field="*" only

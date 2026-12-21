@@ -1,5 +1,6 @@
-"""get()/exists() take `filters` (a dict or a bare id), like every other read, and a swapped
-(filters, fields) call fails with a clear QueryError instead of a database error.
+"""get()/exists() take `filters` (a dict or a bare id), like every other read. filters and fields are positional
+on get/list/list_page, a call that gives them the wrong way round is put right, and get() with several matches
+always returns the newest row (ORDER BY id DESC).
 
 The shape checks are pure; the lookups need a scratch PostgreSQL in ARC_TEST_PG_DSN (skipped otherwise)."""
 
@@ -25,6 +26,17 @@ def test_lookup_filters_accepts_a_dict_or_an_id():
     import uuid
     u = uuid.uuid4()
     assert f("get", u) == {"id": u}
+
+
+def test_arrange_swaps_only_a_list_in_the_filters_place_with_a_dict_in_the_fields_place():
+    a = ReadsMixin._arrange
+    assert a(["full_name"], {"code": "E1"}) == ({"code": "E1"}, ["full_name"])
+    assert a(("full_name",), {"code": "E1"}) == ({"code": "E1"}, ("full_name",))
+    # everything else is left for the normal checks
+    assert a({"code": "E1"}, ["full_name"]) == ({"code": "E1"}, ["full_name"])
+    assert a(["full_name"], None) == (["full_name"], None)
+    assert a({"a": 1}, {"b": 2}) == ({"a": 1}, {"b": 2})
+    assert a("some-id", ["x"]) == ("some-id", ["x"])
 
 
 @pytest.mark.parametrize("bad", [["full_name"], ("a", "b"), 5, None])
@@ -86,6 +98,10 @@ def test_get_and_exists_with_filters(tmp_path):
                 await conn.execute("DROP TABLE IF EXISTS t_get")
                 await conn.execute("CREATE TABLE t_get (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), code text, full_name text)")
                 await conn.execute("INSERT INTO t_get (code, full_name) VALUES ('E1','Ann'), ('E2','Bob')")
+                await conn.execute("INSERT INTO t_get (id, code, full_name) VALUES "
+                                   "('00000000-0000-0000-0000-000000000002','OLD','Dup'), "
+                                   "('00000000-0000-0000-0000-000000000009','NEW','Dup')")
+                await conn.execute("UPDATE t_get SET code = code WHERE code = 'NEW'")   # an edit must not change the answer
                 row_id = await conn.fetchval("SELECT id FROM t_get WHERE code='E2'")
             relay = RelayProvider(SimpleNamespace(get=lambda name: FakePgdb(pool), has=lambda name: False))
 
@@ -98,11 +114,30 @@ def test_get_and_exists_with_filters(tmp_path):
             assert await relay.exists("t_get", filters={"code": "zzz"}) is False
             assert await relay.exists("t_get", row_id) is True
 
-            # swapped order: a clear error, not a database one
+            # filters and fields the wrong way round are put right
+            assert await relay.get("t_get", ["full_name"], {"code": "E1"}) == {"full_name": "Ann"}
+            rows = await relay.list("t_get", ["code"], {"full_name": "Bob"})   # swapped
+            assert rows == [{"code": "E2"}]
+            # what cannot be a swap still fails clearly
             with pytest.raises(QueryError, match=r"get\(table, filters, fields\)"):
-                await relay.get("t_get", ["full_name"], {"code": "E1"})
+                await relay.get("t_get", ["full_name"])
             with pytest.raises(QueryError, match="'fields' must be a list"):
                 await relay.get("t_get", {"code": "E1"}, {"code": "E1"})
+
+            # filters and fields are positional on every read that takes them
+            assert await relay.list("t_get", {"code": "E1"}, ["full_name"]) == [{"full_name": "Ann"}]
+            rows, total = await relay.list_page("t_get", {"code": "E1"}, ["full_name"])
+            assert (rows, total) == ([{"full_name": "Ann"}], 1)
+            assert await relay.count("t_get", {"code": "E1"}) == 1
+            assert await relay.count("t_get") == 4
+            assert await relay.aggregate("t_get", {"code": "E1"}, aggregates={"n": ("count", "*")}) == {"n": 1}
+            # ...but options stay named
+            with pytest.raises(TypeError):
+                await relay.list("t_get", {"code": "E1"}, ["code"], ["code"])
+
+            # several matches: get() returns the newest (highest id), every time
+            for _ in range(3):
+                assert await relay.get("t_get", {"full_name": "Dup"}, ["code"]) == {"code": "NEW"}
             # the old name is gone
             with pytest.raises(TypeError):
                 await relay.get("t_get", key={"code": "E1"}, fields=["code"])
