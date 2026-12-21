@@ -199,11 +199,11 @@ Things worth knowing:
   of a hang.
 - **Any `new_transaction=True` write started from inside another write
   (a hook) waits at most `relay_lock_timeout_seconds` for a row lock**,
-  with or without `lock=True`. Without that limit, such a write on a row
-  the outer write had already changed waited for the outer write, which
-  was waiting for it — something Postgres cannot detect as a deadlock, so
-  it never ended. It now fails with a 409 `row_locked` instead. Writes
-  that are not inside another write get no new limit.
+  with or without `lock=True`. The limit exists because such a write on a
+  row the outer write has already changed would wait for the outer write,
+  which is waiting for it — something Postgres cannot detect as a
+  deadlock. Instead it fails with a 409 `row_locked`. Writes that are not
+  inside another write have no such limit.
 - **It lasts exactly as long as the write.** There is no "release" call:
   commit or rollback (or the process dying) frees it. Keep slow work — an
   external API call, say — out of the hooks of a write that holds a lock,
@@ -214,7 +214,7 @@ Things worth knowing:
   see §2.2 to §2.4.
 
 **Who is recorded:** relay fills in `created_by`/`updated_by` itself — see
-§9.3. There is no `by=` option; passing one is a `TypeError`.
+§9.3.
 
 **Extra options:**
 - `new_transaction=True` — run this write independently of whatever
@@ -253,8 +253,7 @@ await arc.relay.delete("document", doc_id, lock=True, lock_timeout=0)   # fail a
 
 **What it does:** The bulk version of `save()` — one shared transaction for
 the whole batch (all rows succeed, or none do), but hooks still fire ONCE
-PER ROW — a hook you wrote for `save()` works completely unchanged with
-`save_many()`.
+PER ROW — a hook you write for `save()` works as it is with `save_many()`.
 
 **When to use it:** Importing/updating many rows at once, where you want
 one atomic all-or-nothing operation instead of looping `save()` calls
@@ -361,7 +360,7 @@ filter dict (§7). A bare string/UUID is a shortcut for `{"id": that}`.
 the highest id is the most recently created row, and calling `get()` again
 returns the same row even after other rows are edited. (A table whose ids
 were generated some other way, such as random UUIDs, still gets one stable
-answer, but "highest id" no longer means "newest".) This only makes the
+answer, but "highest id" does not mean "newest".) This only makes the
 answer repeatable. Filter on a unique field, or the id, when you need one
 particular row. `list()` is different: with no `order_by` it applies no
 order at all (§2.6).
@@ -516,7 +515,7 @@ fields=[
 # -> {"code": "E001", "email": "...", "department": "Finance", "dept_code": "FIN"}
 ```
 
-**`flat=False` nests**, the way `resolve()` always used to:
+**`flat=False` nests** the columns under the field name:
 
 ```python
 arc.relay.resolve("department", ["dept_name", "code"], flat=False)
@@ -542,10 +541,6 @@ whose reference is empty gives `None` for each flat key, and a dict of
 
 One hop only — `field` must be a plain `REFERENCE` column on the table
 you're querying, not a dotted path, and not another `resolve(...)`.
-
-**Changed default.** Before this, `resolve()` always nested. A caller that
-relied on `row["department"]["dept_name"]` must now pass `flat=False`. No
-plugin in this repository used `resolve()` when the default changed.
 
 ### 2.11 `await arc.relay.sql(statement, *params)` / `sql_one` / `sql_val`
 
@@ -1225,7 +1220,7 @@ same call:**
   re-run the job (module path, qualname, args, kwargs) — a real, committed
   Postgres row, durable before anything runs — then immediately
   self-claims it and runs it in-process, same near-zero latency as the
-  plain fallback always had. If this process dies before finishing, the
+  plain fallback. If this process dies before finishing, the
   row is left claimed with a 60-second lease (renewed every 20 seconds
   while the job is really still running, so a slow job is never mistaken
   for a dead one; a `claim_token` stops a reclaimed job's old runner from
@@ -1234,14 +1229,12 @@ same call:**
   behind Gateway, independent of `lineup` entirely) notices the expired
   lease every 15 seconds and re-runs the job from the row's own payload —
   possibly in a completely different process than the one that originally
-  enqueued it. This is genuinely new: `enqueue()` used to be a pure
-  fire-and-forget `asyncio.create_task()` with nothing behind it at all
-  without `lineup`; it no longer is, for the common case of a plain
-  function with JSON-safe arguments.
+  enqueued it. So even without `lineup`, a plain function with JSON-safe
+  arguments is not fire-and-forget: there is a database row behind it.
 - **No `lineup`, and `fn` ISN'T durable-eligible** (a lambda, a closure, or
   an argument that can't survive a JSON round trip — a live object, a
-  connection, ...): the original in-process `asyncio.create_task()`
-  fallback, genuinely unchanged — runs in this same process, right now,
+  connection, ...): a plain in-process `asyncio.create_task()` — runs in
+  this same process, right now,
   but is lost if the process dies before it finishes. No retry, no
   persistence. `_job_log` still gets a row, but only written AFTER the
   fact, for history — there's nothing durable to recover from if the
@@ -1261,7 +1254,7 @@ hook), `enqueue()` does not dispatch the job until the outermost write has
 committed (or drops it if that write rolls back), so a rolled-back write
 never leaves a job behind. That means the returned `Task` cannot finish
 while that write is still running: **awaiting it inside that same write
-raises `RuntimeError` at once** (it used to wait for itself without end).
+raises `RuntimeError` at once** (it would otherwise wait for itself forever).
 Don't await it there — the job is still queued and its failures are
 logged — or enqueue from an `after_commit` hook, where awaiting is fine.
 `arc.relay.in_write_transaction()` tells a helper which case it is in
@@ -1326,8 +1319,7 @@ A `lineup` worker only listens on queues that existed when it booted, and
 boot only creates queues named by an `@arc.relay.task(queue=...)`. A queue
 you only ever reach with ad hoc `arc.relay.enqueue(fn, queue="mail")`
 calls doesn't exist in a fresh worker, so **jobs pile up in Redis, nothing
-runs them, and no error is raised** (this is how outgoing mail was once
-silently lost). Call `declare_queue` for such queues in your plugin's
+runs them, and no error is raised** (outgoing mail can be silently lost this way). Call `declare_queue` for such queues in your plugin's
 `register()`. Without `lineup` it does nothing, so it's always safe to call.
 
 ```python
@@ -1381,7 +1373,7 @@ Relay registers three nightly maintenance jobs (with `lineup`):
 Deletes run in batches of 5,000, so no long lock is held. Without `lineup`
 the schedules never fire: `arc relay prune-job-log` runs the first by hand
 (or from an external cron). **There is no CLI command for trash or audit
-pruning yet**, so without `lineup` those two never run.
+pruning**, so without `lineup` those two never run.
 
 ---
 
@@ -1421,7 +1413,7 @@ in a totally different process.
 **What it does:** Returns who is acting right now. `save()`, `delete()`,
 `save_many()` and `delete_many()` always record this as `created_by` /
 `updated_by` (and a delete's `deleted_by`); a caller cannot pass anyone
-else — there is no `by=` parameter. The first of these that applies:
+else. The first of these that applies:
 
 | Situation                                              | Recorded as                         |
 |--------------------------------------------------------|-------------------------------------|
@@ -1433,9 +1425,9 @@ else — there is no `by=` parameter. The first of these that applies:
 | Any `arc ...` command: a plugin's CLI, routines, `arc pgdb migrate` | `cli:<os user>@<host>`, e.g. `cli:vignesh@build-01` |
 | Nothing known (a bare script, a test)                  | `None`                              |
 
-`context().user` is unchanged: it is still only the signed-in user's e-mail
-(or `None`) — the CLI, cron and guest names never appear there, so nothing
-mistakes them for a signed-in identity.
+`context().user` is only ever the signed-in user's e-mail (or `None`) — the
+CLI, cron and guest names never appear there, so nothing mistakes them for
+a signed-in identity.
 
 Code that writes `created_by`/`updated_by` with raw SQL should use it too:
 
@@ -1764,82 +1756,61 @@ Postgres's own row lock and so also works across worker processes without
 
 ---
 
-## 17. Recent Security & Correctness Fixes
+## 17. Built-in Safeguards
 
-- **`filters` and `fields` are positional** on `get`, `list`, `list_page`
-  (and `filters` on `count`, `exists`, `aggregate`); options stay keyword-only
-  (§2.5, §2.6). **`get()` returns the newest matching row** (`ORDER BY id DESC`)
-  so repeated calls give the same row; before, with several matches the row
-  could change after an unrelated edit. A swapped list/dict pair is put right.
+What relay enforces for you, so you don't have to remember it at every call
+site.
 
-- **`get()` and `exists()` take `filters`, not `key`** (§2.5, §2.13) — the
-  name every other read uses. A bare id is still a shortcut. Swapping the
-  filters and fields arguments, or passing a non-dict `filters`, a non-list
-  `fields` or a non-list `order_by`, now raises a `QueryError` naming the
-  mistake; before, a swapped `get()` surfaced as a database
-  `'list' object has no attribute 'bytes'`. The `key=` keyword is gone.
-
-- **`resolve()` is flat by default, and `fields` accepts `(column, alias)`
-  pairs** (§2.10). Joined columns come back as `department_dept_name`, or
-  under the alias you give; `flat=False` restores the nested shape. Output
-  names are validated (identifiers only, at most 63 characters, no two
-  columns on one key). The row-shaping step now works out its keys once per
-  query instead of once per row, about 1.2 µs → 0.3 µs per row for flat
-  output. The SQL sent to Postgres is unchanged apart from the alias text.
-
-- **relay records who did every write itself; `by=` is gone** (§9.3). A
-  write that forgot `by=` used to record nobody — and an update then kept
-  the *previous* editor's name, so the audit trail credited them with the
-  change. Every CLI path (authn commands, routines) now records
-  `cli:<os user>@<host>`, a re-run abandoned job keeps who queued it, and
-  scheduled jobs record `cron:<task>`. Applies to writes made from now on.
-
-- **A Struct payload parameter beside any non-injected parameter is now
-  refused at registration** (§5.2). Before, the other parameter silently
-  got its default — or the call failed — whatever the caller sent.
-  Tests: `tests/test_whitelist_payload_params.py`.
-
-- **Three waits that could never end now fail fast** (over HTTP they used
-  to end only at gateway's 60-second handler timeout, holding a database
-  connection all along; from the CLI, a routine or a script, never):
-  awaiting an `enqueue()` Task inside the write that queued it raises
-  `RuntimeError` (§8.1); a `new_transaction=True` write inside another
-  write waits at most `relay_lock_timeout_seconds` for a row lock, then
-  409 `row_locked` (§2.1); `arc.relay.lock()` refuses a lock the same task
-  already holds, and its in-process fallback now enforces `timeout`
-  (§10.2). Tests: `tests/test_hang_guards.py`.
-
-- **Raw `like`/`ilike` filters now bound pattern length (≤200 chars) and
-  wildcard count (≤10 `%`/`_`)** — `MAX_LIKE_PATTERN_LENGTH` /
-  `MAX_LIKE_WILDCARDS` in `query.py`. Unlike `contains`/`startswith`/
-  `endswith` (which always escape the caller's value before wrapping it
-  in at most two engine-chosen wildcards), raw `like`/`ilike` pass the
-  caller's entire pattern to Postgres verbatim — an unbounded wildcard
-  count (`%_%_%_%_%_%_%x`) is a cheap CPU-burn primitive against
-  Postgres's backtracking LIKE matcher. Coordinates with, doesn't
-  duplicate, admin's `_search_where` term-count bound (already safe by
-  construction, since it always escapes the caller's term first).
-- **The durable job reaper refuses to dispatch a `_job_log` payload whose
-  module isn't an installed plugin** — closing a path where a crafted or
-  stale row's `module` field could otherwise get imported and called.
-  The check is per plugin, not per function: a forged row can still name
-  any module-level function of an installed plugin. That's acceptable
-  because only trusted code writes `_job_log`, but treat write access to
-  that table as the ability to run plugin code.
-- **The durable job reaper now heartbeats its lease and fences completion
-  with a `claim_token`**, instead of a single claim-at-start with no
-  renewal. A long-running job whose lease expired before it finished
-  could previously be picked up a second time by another
-  worker/process — the heartbeat extends the lease periodically while
-  the job is genuinely still running, and the `claim_token` check on the
-  final UPDATE stops a stale, already-reaped worker from corrupting the
-  bookkeeping of a job someone else has since reclaimed. See lineup's own
-  doc for the identical fix mirrored there (no cross-import between the
-  two — each carries its own copy, deliberately).
-- **`headers` added to `_INJECTED_PARAM_NAMES`** — a whitelisted function
-  can now declare a `headers` parameter (like `identity`/`client_ip`) and
-  receive the real request headers, without that param name being
-  mistaken for a caller-supplied filter/body key.
+- **Every write records who did it** (§9.3). `created_by` / `updated_by` /
+  `deleted_by` always come from `arc.relay.actor()`, never from the caller.
+  Every CLI path (authn commands, routines) records `cli:<os user>@<host>`, a
+  re-run abandoned job keeps who queued it, and scheduled jobs record
+  `cron:<task>`.
+- **Argument mistakes are caught early with a clear message** (§2.5, §2.10).
+  A non-dict `filters`, a non-list `fields` or `order_by`, an alias that is
+  not a plain identifier, or two columns on one output key raises a
+  `QueryError` naming the mistake. A list/dict pair given in the wrong order
+  to `get`, `list` or `list_page` is put right.
+- **A Struct payload parameter beside any non-injected parameter is refused
+  at registration** (§5.2): the other parameter could never receive a
+  value. Tests: `tests/test_whitelist_payload_params.py`.
+- **Waits that could never end fail fast** (over HTTP they would end only at
+  gateway's 60-second handler timeout, holding a database connection all
+  along; from the CLI, a routine or a script, never): awaiting an
+  `enqueue()` Task inside the write that queued it raises `RuntimeError`
+  (§8.1); a `new_transaction=True` write inside another write waits at most
+  `relay_lock_timeout_seconds` for a row lock, then 409 `row_locked` (§2.1);
+  `arc.relay.lock()` refuses a lock the same task already holds, and its
+  in-process fallback enforces `timeout` (§10.2). Tests:
+  `tests/test_hang_guards.py`.
+- **Raw `like`/`ilike` filters are bounded** to ≤200 characters and ≤10
+  wildcards (`%`/`_`) — `MAX_LIKE_PATTERN_LENGTH` / `MAX_LIKE_WILDCARDS` in
+  `query.py`. Unlike `contains`/`startswith`/`endswith` (which always escape
+  the caller's value before wrapping it in at most two engine-chosen
+  wildcards), raw `like`/`ilike` pass the caller's entire pattern to
+  Postgres verbatim, and an unbounded wildcard count (`%_%_%_%_%_%_%x`) is a
+  cheap CPU-burn primitive against Postgres's backtracking LIKE matcher.
+  Admin's `_search_where` term-count bound is separate and already safe by
+  construction, since it always escapes the caller's term first.
+- **The durable job reaper only dispatches a `_job_log` payload whose module
+  is an installed plugin**, so a crafted or stale row's `module` field
+  cannot get an arbitrary module imported and called. The check is per
+  plugin, not per function: a forged row can still name any module-level
+  function of an installed plugin. That is acceptable because only trusted
+  code writes `_job_log`, but treat write access to that table as the
+  ability to run plugin code.
+- **The durable job reaper heartbeats its lease and fences completion with a
+  `claim_token`.** A long-running job whose lease would otherwise expire is
+  not picked up a second time by another worker/process: the heartbeat
+  extends the lease while the job is genuinely still running, and the
+  `claim_token` check on the final UPDATE stops a stale, already-reaped
+  worker from corrupting the bookkeeping of a job someone else has since
+  reclaimed. lineup carries its own copy of the same mechanism (no
+  cross-import between the two, deliberately).
+- **`headers` is an injected parameter name** (§5.3): a whitelisted function
+  can declare `headers` (like `identity`/`client_ip`) and receive the real
+  request headers, without that name being mistaken for a caller-supplied
+  filter/body key.
 
 ---
 
