@@ -162,7 +162,7 @@ class FakePgdb:
         self._pool = pool
 
     def schema(self, table):
-        return SimpleNamespace(fields=[], unique_together=[])
+        return SimpleNamespace(fields=[], unique_together=[], columns_by_name=dict.fromkeys(["id", "title", "note"]))
 
     @asynccontextmanager
     async def acquire(self):
@@ -226,7 +226,7 @@ def test_new_transaction_write_on_the_outer_writes_row_fails_instead_of_hanging(
 
             holder = asyncio.create_task(hold_then_release())
             await asyncio.sleep(0.1)
-            saved = await relay.save("t_hang", {"id": row_id, "title": "waited"}, new_transaction=True)
+            saved = await relay.save("t_hang", {"id": row_id, "title": "waited"}, new_transaction=True, output=["title"])
             await holder
             assert saved["title"] == "waited"
         finally:

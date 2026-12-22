@@ -29,7 +29,7 @@ class FakePgdb:
     def schema(self, table):
         if table != "t_doc":
             raise KeyError(table)
-        return SimpleNamespace(fields=[], unique_together=[])
+        return SimpleNamespace(fields=[], unique_together=[], columns_by_name=dict.fromkeys(["id", "title", "version"]))
 
     @asynccontextmanager
     async def acquire(self):
@@ -136,7 +136,7 @@ def test_save_lock():
                 await relay.save("t_doc", {"id": doc_id, "title": "x"}, lock=True, lock_timeout=-1)
 
             # --- free row: lock=True is just a normal save, and returns the row
-            saved = await relay.save("t_doc", {"id": doc_id, "title": "unlocked"}, lock=True)
+            saved = await relay.save("t_doc", {"id": doc_id, "title": "unlocked"}, lock=True, output=["title"])
             assert saved["title"] == "unlocked"
 
             # --- lock_timeout=0: turned away at once, nothing written
@@ -176,7 +176,7 @@ def test_save_lock():
 
             release, holder = await _hold(pool, doc_id, then_set_version=100)
             waiter = asyncio.create_task(
-                relay.save("t_doc", {"id": doc_id, "title": "second"}, lock=True, lock_timeout=5)
+                relay.save("t_doc", {"id": doc_id, "title": "second"}, lock=True, lock_timeout=5, output=["title"])
             )
             await asyncio.sleep(0.3)
             assert not waiter.done()  # still waiting, not failed
@@ -205,7 +205,7 @@ def test_save_lock():
                 )
 
             # --- an insert has no row to lock: lock=True changes nothing about it
-            created = await relay.save("t_doc", {"title": "brand new"}, lock=True)
+            created = await relay.save("t_doc", {"title": "brand new"}, lock=True, output=["title"])
             assert created["title"] == "brand new"
 
             # --- the same transaction asking again for a row it holds never waits (a hook's nested save)
@@ -218,7 +218,7 @@ def test_save_lock():
                     token = _active_conn.set(conn)
                     try:
                         nested = await relay.save(
-                            "t_doc", {"id": doc_id, "title": "nested"}, lock=True, lock_timeout=0
+                            "t_doc", {"id": doc_id, "title": "nested"}, lock=True, lock_timeout=0, output=["title"]
                         )
                     finally:
                         _active_conn.reset(token)
@@ -328,9 +328,9 @@ def test_save_many_lock():
 
             # a free batch, mixing updates and an insert
             out = await relay.save_many(
-                "t_doc", [{"id": a, "title": "A1"}, {"title": "new"}, {"id": b, "title": "B1"}], lock=True
+                "t_doc", [{"id": a, "title": "A1"}, {"title": "new"}, {"id": b, "title": "B1"}], lock=True, output=["title"]
             )
-            assert sorted(r["title"] for r in out) == ["A1", "B1", "new"]
+            assert sorted(r["title"] for r in out["rows"]) == ["A1", "B1", "new"]
 
             # ONE row of the batch is held by someone else: the WHOLE batch is turned away, nothing written
             # (the held row is the one that sorts LAST: locks are taken in id order, so a lock step that only
@@ -395,11 +395,11 @@ def test_save_many_lock():
                     ),
                     20,
                 )
-                assert len(first) == 3 and len(second) == 3
+                assert first["count"] == 3 and second["count"] == 3
 
             # a row asked for twice is still one lock
             out = await relay.save_many("t_doc", [{"id": a, "title": "p"}, {"id": a, "title": "q"}], lock=True)
-            assert len(out) == 2
+            assert out["count"] == 2
         finally:
             await _release_all()
             async with pool.acquire() as conn:

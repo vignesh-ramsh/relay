@@ -90,6 +90,21 @@ row — you'll use this far more than raw insert/update.
 
 **When to use it:** Any single-row create or update.
 
+**What it returns:** `{"id": ...}`, not the row. Ask for more with
+`output=[...]`; hooks always see the whole row either way.
+
+```python
+await arc.relay.save("employee", data)
+# {"id": ...}
+await arc.relay.save("employee", data, output=["employee_code", "status"])
+# {"id": ..., "employee_code": "E001", "status": "Active"}
+await arc.relay.save("employee", data, output=arc.relay.all_columns("employee"))
+# the whole row
+```
+
+`output` must be a list of the table's field names, or the call is refused
+before anything is written: 400 `invalid_output`.
+
 **How to decide what happens:**
 
 | What `data` contains          | What `save()` does                                              |
@@ -277,6 +292,22 @@ await arc.relay.save_many(
     match_on=["employee_code"],
 )
 ```
+
+**What it returns:** a count and a message, not the rows. `output=` works
+as on `save()` and adds `rows`:
+
+```python
+await arc.relay.save_many("employee", rows)
+# {"count": 2, "message": "2 rows gets saved"}
+await arc.relay.save_many("employee", rows, output=["employee_code"])
+# {"count": 2, "message": "2 rows gets saved",
+#  "rows": [{"id": ..., "employee_code": "E001"}, {"id": ..., "employee_code": "E002"}]}
+```
+
+`rows` holds inserted rows first, then updated ones, so it is **not** in the
+order you passed them: put a business key in `output` to tell them apart.
+`output=[]` gives the ids alone. `count` is rows written, so a `match_on`
+that updates several records counts each of them.
 
 **One real difference from `save()`:** with `match_on`, if MORE than one
 existing row matches for a given input row, `save_many()` updates **all**
@@ -1576,7 +1607,7 @@ server log. A Superuser additionally gets a `detail` with the traceback on a
 
 | Status | `code` | When |
 |---|---|---|
-| 400 | `invalid_json`, `invalid_arguments`, `invalid_query`, `invalid_match_on` | Bad body, bad or missing argument, bad filter/field/sort/page |
+| 400 | `invalid_json`, `invalid_arguments`, `invalid_query`, `invalid_match_on`, `invalid_output` | Bad body, bad or missing argument, bad filter/field/sort/page |
 | 401 | `unauthorized` | Not signed in |
 | 403 | `forbidden` | Signed in, but not allowed |
 | 404 | `not_found` | No such URL or record (including `save()` with a stale id) |

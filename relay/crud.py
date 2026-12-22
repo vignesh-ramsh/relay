@@ -213,6 +213,32 @@ class CrudMixin:
                     if f not in row:
                         fail(f"match_on field {query.quoted(f)} is missing from the data being saved")
 
+    def _check_output(self, caller: str, table: str, output: Any) -> None:
+        """Refuse a bad `output` before anything is written."""
+        if output is None:
+            return
+
+        def fail(public: str, detail: str) -> None:
+            raise query.QueryError(
+                f"{caller}() on '{table}': {public}{detail}", public=public, code="invalid_output"
+            )
+
+        if not isinstance(output, (list, tuple)) or not all(isinstance(f, str) for f in output):
+            fail("output must be a list of field names", f" (got {output!r:.64})")
+        if not output:
+            return
+        columns = self._psqldb.schema(table).columns_by_name
+        unknown = [f for f in output if f not in columns]
+        if unknown:
+            fail("Unknown field in output", f": {unknown} (known: {sorted(columns)})")
+
+    @staticmethod
+    def _pick(row: dict | None, output: list[str] | None) -> dict | None:
+        """What a caller of save()/save_many() gets back of one saved row: its id and the fields asked for."""
+        if row is None:
+            return None
+        return {"id": row["id"], **{f: row[f] for f in output or ()}}
+
     async def _resolve_match_on(
         self,
         table: str,
@@ -277,6 +303,7 @@ class CrudMixin:
         data: dict,
         *,
         match_on: list[str] | None = None,
+        output: list[str] | None = None,
         allow_insert: bool = True,
         allow_update: bool = True,
         new_transaction: bool = False,
@@ -290,6 +317,10 @@ class CrudMixin:
         skip_on_rollback: bool = False,
     ) -> dict:
         """Insert-or-update, one method (docs/arc-relay.MD §2.1).
+
+        Returns {"id": ...} for the saved row. `output=[field, ...]` adds those
+        fields; arc.relay.all_columns(table) asks for the whole row. Hooks always
+        see the whole row, whatever `output` says.
 
         lock=True takes Postgres's own row lock on the row being UPDATED
         (`SELECT ... FOR UPDATE`) at the start of the write's transaction,
@@ -395,6 +426,7 @@ class CrudMixin:
         token = _skip_hook_events.set(skip)
         try:
             self._check_match_on("save", table, match_on, [data])
+            self._check_output("save", table, output)
             if data.get("id") is not None:
                 if not allow_update:
                     raise query.QueryError(
@@ -417,12 +449,12 @@ class CrudMixin:
                         f"always means update; to insert, omit the id (or use match_on).",
                         public="Record not found.", status=404, code="not_found",
                     )
-                return updated
+                return self._pick(updated, output)
 
             if match_on:
                 filters = {f: data[f] for f in match_on}
                 if self._match_on_is_constraint_backed(table, match_on):
-                    return await self._resolve_match_on(
+                    saved = await self._resolve_match_on(
                         table,
                         data,
                         match_on,
@@ -433,6 +465,7 @@ class CrudMixin:
                         new_transaction=new_transaction,
                         lock_timeout=row_lock_timeout,
                     )
+                    return self._pick(saved, output)
                 # str() every value so the same logical key always locks the
                 # same name regardless of how the caller spelled it (UUID vs
                 # str, ...).
@@ -440,7 +473,7 @@ class CrudMixin:
                     f"relay:save:{table}:{sorted((k, str(v)) for k, v in filters.items())}"
                 )
                 async with self.lock(lock_key):
-                    return await self._resolve_match_on(
+                    saved = await self._resolve_match_on(
                         table,
                         data,
                         match_on,
@@ -451,6 +484,7 @@ class CrudMixin:
                         new_transaction=new_transaction,
                         lock_timeout=row_lock_timeout,
                     )
+                    return self._pick(saved, output)
 
             if not allow_insert:
                 raise query.QueryError(
@@ -459,7 +493,9 @@ class CrudMixin:
                     public="This record can't be created.", status=409, code="not_allowed",
                 )
             payload = {k: v for k, v in data.items() if k != "id"}
-            return await self._insert(table, payload, by=by, new_transaction=new_transaction)
+            return self._pick(
+                await self._insert(table, payload, by=by, new_transaction=new_transaction), output
+            )
         finally:
             _skip_hook_events.reset(token)
 
@@ -633,12 +669,20 @@ class CrudMixin:
                 deferred.append((table, ctx, True))
         return [ctx.new for ctx in ctxs]
 
+    def _batch_result(self, rows: list[dict | None], output: list[str] | None) -> dict:
+        saved = [self._pick(r, output) for r in rows if r is not None]
+        result: dict = {"count": len(saved), "message": f"{len(saved)} rows gets saved"}
+        if output is not None:
+            result["rows"] = saved
+        return result
+
     async def save_many(
         self,
         table: str,
         rows: list[dict],
         *,
         match_on: list[str] | None = None,
+        output: list[str] | None = None,
         allow_insert: bool = True,
         allow_update: bool = True,
         limit: int | None = None,
@@ -651,9 +695,16 @@ class CrudMixin:
         skip_after_save: bool = False,
         skip_after_commit: bool = False,
         skip_on_rollback: bool = False,
-    ) -> list[dict]:
+    ) -> dict:
         """Bulk insert-or-update, one shared transaction for the whole
-        batch. Per row: `id` present -> update that row directly. No id,
+        batch.
+
+        Returns {"count": n, "message": "n rows gets saved"}. With `output=[...]`
+        it also holds "rows": one {"id": ..., <fields>} per saved row, inserted
+        rows first, then updated ones, so NOT in the order given (`output=[]`
+        is ids only). Put a business key in `output` to tell rows apart.
+
+        Per row: `id` present -> update that row directly. No id,
         `match_on` given -> matched against existing rows on those
         field(s) — unlike save(), ALL matches get updated (an intentional
         fan-out, not an error). `limit`, if given, caps how many existing
@@ -721,8 +772,9 @@ class CrudMixin:
         try:
             self._psqldb.schema(table)
             self._check_match_on("save_many", table, match_on, rows)
+            self._check_output("save_many", table, output)
             if not rows:
-                return []
+                return self._batch_result([], output)
             insert_ctxs: list[HookContext] = []
             update_ctxs: list[HookContext] = []
             dry_run = _dry_run.get()
@@ -924,9 +976,9 @@ class CrudMixin:
                                     conn=conn,
                                 )
                                 # pgdb.update_many() already returns plain dicts
-                                results_by_id = {r["id"]: r for r in results}
+                                results_by_id = {str(r["id"]).lower(): r for r in results}
                                 for (rid, _d), c in zip(update_targets, update_ctxs):
-                                    c.new = results_by_id.get(rid)
+                                    c.new = results_by_id.get(str(rid).lower())
                                     c.doc = _postwrite_doc(c.new, c.doc.old, is_new=False)
 
                             for ctx in all_ctxs:
@@ -941,7 +993,7 @@ class CrudMixin:
                         ctx.conn = None
                 for ctx in [*insert_ctxs, *update_ctxs]:
                     deferred.append((table, ctx, True))
-            return [ctx.new for ctx in [*insert_ctxs, *update_ctxs]]
+            return self._batch_result([ctx.new for ctx in [*insert_ctxs, *update_ctxs]], output)
         finally:
             _skip_hook_events.reset(token)
 
