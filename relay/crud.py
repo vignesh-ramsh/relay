@@ -187,6 +187,32 @@ class CrudMixin:
         match_set = set(match_on)
         return any(set(ut["fields"]) == match_set for ut in schema.unique_together)
 
+    def _check_match_on(self, caller: str, table: str, match_on: Any, rows: list[dict]) -> None:
+        """Raise a readable QueryError for a bad `match_on`, instead of the KeyError it would
+        cause further down. `rows` are checked for the fields named; a row with an "id" is
+        updated by id and needs none of them."""
+        if match_on is None:
+            return
+
+        def fail(public: str, detail: str = "") -> None:
+            raise query.QueryError(
+                f"{caller}() on '{table}': {public}{detail}", public=public, code="invalid_match_on"
+            )
+
+        if not isinstance(match_on, (list, tuple)) or not match_on or not all(isinstance(f, str) for f in match_on):
+            fail("match_on must be a non-empty list of field names", f" (got {match_on!r:.64})")
+
+        columns = self._psqldb.schema(table).columns_by_name
+        unknown = [f for f in match_on if f not in columns]
+        if unknown:
+            fail("Unknown field in match_on", f": {unknown} (known: {sorted(columns)})")
+
+        for row in rows:
+            if row.get("id") is None:
+                for f in match_on:
+                    if f not in row:
+                        fail(f"match_on field {query.quoted(f)} is missing from the data being saved")
+
     async def _resolve_match_on(
         self,
         table: str,
@@ -368,6 +394,7 @@ class CrudMixin:
         )
         token = _skip_hook_events.set(skip)
         try:
+            self._check_match_on("save", table, match_on, [data])
             if data.get("id") is not None:
                 if not allow_update:
                     raise query.QueryError(
@@ -693,6 +720,7 @@ class CrudMixin:
         token = _skip_hook_events.set(skip)
         try:
             self._psqldb.schema(table)
+            self._check_match_on("save_many", table, match_on, rows)
             if not rows:
                 return []
             insert_ctxs: list[HookContext] = []

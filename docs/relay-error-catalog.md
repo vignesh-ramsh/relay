@@ -119,6 +119,9 @@ user can actually cause, so it is the most valuable row set to get right.
 | E75 | Text containing a NUL character | 422 | `invalid_value` | `name` contains a character that can't be saved. | 500 |
 | E76 | A value only the database refuses: a filter operand, a row id | 422 | `invalid_value` | A value has the wrong format. / A value is too long. / A number is too large. | 500 |
 | E66 | Unknown field in the data being saved | 400 | `invalid_arguments` | Unknown field: `foo`. | 500 |
+| E77 | `match_on` is not a non-empty list of field names | 400 | `invalid_match_on` | match_on must be a non-empty list of field names | 500 (`KeyError`); `[]` was ignored |
+| E78 | `match_on` names a field the table doesn't have | 400 | `invalid_match_on` | Unknown field in match_on | 500 (`KeyError`) |
+| E79 | A field named in `match_on` is missing from the data being saved | 400 | `invalid_match_on` | match_on field `code` is missing from the data being saved | 500 (`KeyError`) |
 | E67 | `save(match_on=…)` matched more than one record | 409 | `ambiguous` | More than one record matches. Nothing was changed. | 500 |
 | E68 | Write refused by `allow_insert=False` / `allow_update=False` | 409 | `not_allowed` | This record can't be created. / This record can't be updated. | 500 |
 | E69 | Another write is changing the same record (row lock, deadlock, or `new_transaction` wait) | 409 | `busy` | This record is being changed by someone else. Try again in a moment. | 409, names the table and the row UUID |

@@ -113,6 +113,13 @@ await arc.relay.save(
 )
 ```
 
+`match_on` is a non-empty list of field **names**, and the data being saved must
+hold a value for each. Anything else (`match_on="code"`, `match_on=[]`, a field
+the table doesn't have, a named field left out of the data) is refused before
+anything is read or written: 400 `invalid_match_on`, saying which it was.
+`save_many()` does the same. Leave `match_on` out (or pass `None`) for a plain
+insert.
+
 **Concurrency note (worth knowing, rarely worth worrying about):** when
 `match_on` doesn't correspond to a real database-level unique constraint,
 `save()` wraps the whole "look up, then insert-or-update" sequence in a
@@ -1569,7 +1576,7 @@ server log. A Superuser additionally gets a `detail` with the traceback on a
 
 | Status | `code` | When |
 |---|---|---|
-| 400 | `invalid_json`, `invalid_arguments`, `invalid_query` | Bad body, bad or missing argument, bad filter/field/sort/page |
+| 400 | `invalid_json`, `invalid_arguments`, `invalid_query`, `invalid_match_on` | Bad body, bad or missing argument, bad filter/field/sort/page |
 | 401 | `unauthorized` | Not signed in |
 | 403 | `forbidden` | Signed in, but not allowed |
 | 404 | `not_found` | No such URL or record (including `save()` with a stale id) |
