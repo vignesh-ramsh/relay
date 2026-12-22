@@ -20,7 +20,7 @@ from uuid import UUID
 from . import query
 from .resolvers import FieldResolver
 
-# list()/list_page()'s row cap (§9/§3 — the doc's own "the day a 2M-row
+# list()'s row cap (§9/§3 — the doc's own "the day a 2M-row
 # table meets a UI that forgot `limit`" scenario), configurable per project
 # via arc.settings (declared in register(), relay/__init__.py, plain — not
 # secret, there's nothing sensitive about a row-count ceiling).
@@ -32,7 +32,7 @@ from .resolvers import FieldResolver
 #     reach through a query-string value (a whitelisted function author
 #     has to choose it in code).
 #   * RELAY_LIST_MAX_LIMIT_KEY — a hard ceiling on any EXPLICIT `limit`,
-#     scoped to list()/list_page() only (see _resolve_and_cap_list_limit).
+#     scoped to list() only (see _resolve_and_cap_list_limit).
 #     Deliberately NOT enforced on `get()`'s own internal limit=1, or on
 #     save()/save_many()'s match_on resolution lookups — those are
 #     already-bounded internal correctness mechanisms, not the "someone
@@ -84,7 +84,7 @@ class ReadsMixin:
         return [f.name for f in self._psqldb.schema(table).column_fields()]
 
     def _resolve_and_cap_list_limit(self, limit: Any) -> int | None:
-        """The one place list()/list_page()'s `limit` argument is turned
+        """The one place list()'s `limit` argument is turned
         into a concrete value — see the module-level RELAY_LIST_*_KEY
         settings and _UNSET_LIMIT for the full reasoning.
 
@@ -99,7 +99,7 @@ class ReadsMixin:
         query.py's build_select — query.py stays a pure function of
         (schema, arguments) with no settings/config dependency at all
         (its own module docstring), and this check only ever applies to
-        list()/list_page() specifically, never to get()'s internal
+        list() specifically, never to get()'s internal
         limit=1 or to save()/save_many()'s own match_on resolution
         lookups, which are a different, already-bounded concern."""
         if limit is _UNSET_LIMIT:
@@ -321,86 +321,6 @@ class ReadsMixin:
         )
         async with self._connection(new_transaction=new_transaction) as conn:
             return await conn.fetchval(sql, *params)
-
-    async def list_page(
-        self,
-        table: str,
-        filters: dict[str, Any] | None = None,
-        fields: list[str | tuple[str, str] | query.Resolve | FieldResolver] | None = None,
-        *,
-        order_by: list[str] | None = None,
-        limit: int | None = _UNSET_LIMIT,
-        offset: int = 0,
-        distinct: bool = False,
-        new_transaction: bool = False,
-    ) -> tuple[list[dict], int]:
-        """(rows, total) — the same rows list() would return for these
-        exact arguments, plus a total count of every row matching
-        `filters` regardless of limit/offset, so a caller can tell "is
-        there more" without a second, separately-written count() call
-        (and without the two ever silently drifting out of sync on
-        filters, since both are built from the same `filters` here).
-
-        Deliberately NOT a dict with fixed key names like {"rows": ...,
-        "total": ...} — that would be dictating an HTTP response envelope
-        from inside a plain data-access method, which isn't this layer's
-        job; list()/count()/aggregate() return plain data with no opinion
-        about wire shape either, and this stays consistent with them. The
-        caller (a whitelisted function, usually) decides what its own
-        response actually looks like.
-
-        Also deliberately not "the" pagination mechanism — this is the
-        OFFSET+total convenience specifically. A caller that wants
-        cursor-based paging (no COUNT(*) at all — cheaper and more
-        consistent under concurrent writes at real scale) already has
-        everything it needs in plain list() + filters + order_by (e.g.
-        filters={"id": {"gt": last_seen_id}}); it never needs this method.
-
-        Runs both queries on ONE shared connection rather than two
-        separate pool checkouts (still two queries, not one round-trip —
-        no SELECT ... count(*) OVER() window-function trick here; revisit
-        only if profiling ever shows the extra round-trip actually
-        matters)."""
-        schema = self._psqldb.schema(table)
-        filters, fields = self._arrange(filters, fields)
-        limit = self._resolve_and_cap_list_limit(limit)
-        select_sql, select_params = query.build_select(
-            table,
-            schema,
-            filters=filters,
-            fields=fields,
-            order_by=order_by,
-            limit=limit,
-            offset=offset,
-            distinct=distinct,
-            ref_columns=self._psqldb.ref_columns(),
-            schema_lookup=self._psqldb.schema,
-        )
-        if distinct:
-            # The total must count what the page shows: distinct combinations, not every matching row.
-            distinct_sql, count_params = query.build_select(
-                table,
-                schema,
-                filters=filters,
-                fields=fields,
-                order_by=None,
-                limit=None,
-                offset=0,
-                distinct=True,
-                ref_columns=self._psqldb.ref_columns(),
-                schema_lookup=self._psqldb.schema,
-            )
-            count_sql = f"SELECT count(*) FROM ({distinct_sql}) AS _distinct_rows"
-        else:
-            count_sql, count_params = query.build_count(
-                table, schema, filters=filters, ref_columns=self._psqldb.ref_columns()
-            )
-        async with self._connection(new_transaction=new_transaction) as conn:
-            rows = await conn.fetch(select_sql, *select_params)
-            total = await conn.fetchval(count_sql, *count_params)
-        shaped = self._shape_rows(rows, fields)
-        await self._resolve_fields(shaped, fields)
-        return shaped, total
 
     async def aggregate(
         self,

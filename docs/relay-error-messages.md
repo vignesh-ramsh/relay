@@ -83,7 +83,7 @@ Sections C–E are read by developers and operators.
 
 ## D. Developer-only: registration, boot and misuse
 
-- Boot: `'relay_list_default_limit' (N) is greater than 'relay_list_max_limit' (M) — every ordinary list()/list_page() call (no explicit limit) would immediately exceed the configured maximum. Lower the default or raise the max.`
+- Boot: `'relay_list_default_limit' (N) is greater than 'relay_list_max_limit' (M) — every ordinary list() call (no explicit limit) would immediately exceed the configured maximum. Lower the default or raise the max.`
 - Boot: `'relay_lock_timeout_seconds' is -1; it cannot be negative (use 0 for 'never wait').`
 - Hooks: `@arc.relay.validate used outside register_hooks() — hook decorators only work on functions defined in a plugins/<plugin>/hooks/<Table>.py file loaded via arc.relay.register_hooks().`
 - Whitelist: `whitelisted function has more than one arc.codec.Struct-typed parameter ('a' and 'b') — only one typed payload parameter is supported per function.`

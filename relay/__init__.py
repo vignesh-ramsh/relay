@@ -346,7 +346,7 @@ class RelayProvider(
     # class declaration below.
 
     # all_columns/_resolve_and_cap_list_limit and the full Query Engine
-    # (get, list, _select, _shape_row, _resolve_fields, count, list_page,
+    # (get, list, _select, _shape_row, _resolve_fields, count,
     # aggregate, resolve, sql, sql_one, sql_val — docs/arc.MD §3.4) now
     # live in relay/reads.py's ReadsMixin — RelayProvider inherits from it,
     # see the class declaration below.
@@ -471,7 +471,7 @@ def register(kernel: Any) -> None:
         "your decision, so nothing is deleted until you set a number.",
     )
 
-    # list()/list_page()'s row cap — see the module-level constants' own
+    # list()'s row cap — see the module-level constants' own
     # docstring for the full split between "default" and "max". Plain
     # settings, not secret: there's nothing sensitive about a row-count
     # ceiling.
@@ -497,7 +497,7 @@ def register(kernel: Any) -> None:
         raise RuntimeError(
             f"'{RELAY_LIST_DEFAULT_LIMIT_KEY}' ({list_default_limit}) is greater than "
             f"'{RELAY_LIST_MAX_LIMIT_KEY}' ({list_max_limit}) — every ordinary "
-            f"list()/list_page() call (no explicit limit) would immediately exceed "
+            f"list() call (no explicit limit) would immediately exceed "
             f"the configured maximum. Lower the default or raise the max."
         )
 

@@ -1,5 +1,5 @@
 """get()/exists() take `filters` (a dict or a bare id), like every other read. filters and fields are positional
-on get/list/list_page, a call that gives them the wrong way round is put right, and get() with several matches
+on get/list, a call that gives them the wrong way round is put right, and get() with several matches
 always returns the newest row (ORDER BY id DESC).
 
 The shape checks are pure; the lookups need a scratch PostgreSQL in ARC_TEST_PG_DSN (skipped otherwise)."""
@@ -126,8 +126,6 @@ def test_get_and_exists_with_filters(tmp_path):
 
             # filters and fields are positional on every read that takes them
             assert await relay.list("t_get", {"code": "E1"}, ["full_name"]) == [{"full_name": "Ann"}]
-            rows, total = await relay.list_page("t_get", {"code": "E1"}, ["full_name"])
-            assert (rows, total) == ([{"full_name": "Ann"}], 1)
             assert await relay.count("t_get", {"code": "E1"}) == 1
             assert await relay.count("t_get") == 4
             assert await relay.aggregate("t_get", {"code": "E1"}, aggregates={"n": ("count", "*")}) == {"n": 1}

@@ -389,7 +389,7 @@ employee = await arc.relay.get("employee", filters={"employee_code": "E001"}, fi
 ```
 
 The second argument is called `filters`, the same name every other read uses
-(`list`, `list_page`, `count`, `exists`, `aggregate`). It takes the same
+(`list`, `count`, `exists`, `aggregate`). It takes the same
 filter dict (§7). A bare string/UUID is a shortcut for `{"id": that}`.
 
 **Which row you get when several match.** `get()` always returns the
@@ -429,8 +429,7 @@ employee = await arc.relay.get("employee", employee_id, all_fields)
 `filters` and `fields` are the second and third arguments, so
 `list("employee", {"status": "Active"}, ["full_name"])` works, as does
 naming them. Everything after them (`order_by`, `limit`, `offset`,
-`distinct`, `new_transaction`) must be named. The same holds for
-`list_page`; `count(table, filters)`, `exists(table, filters)` and
+`distinct`, `new_transaction`) must be named. `count(table, filters)`, `exists(table, filters)` and
 `aggregate(table, filters, *, group_by=..., aggregates=...)` take `filters`
 second too. A list/dict pair in the wrong places is put right, as for `get()`.
 
@@ -470,28 +469,7 @@ departments = await arc.relay.list(
 )
 ```
 
-### 2.7 `await arc.relay.list_page(table, ...)`
-
-**What it does:** Exactly what `list()` returns, PLUS the total count of
-every row matching the filter (ignoring limit/offset) — for building a
-"page 3 of 12" UI without a second, separately-written `count()` call that
-could drift out of sync with your filters.
-
-```python
-rows, total = await arc.relay.list_page(
-    "employee", filters={"status": "Active"}, fields=["full_name"], limit=20, offset=40,
-)
-```
-
-Returns a plain `(rows, total)` tuple — not a fixed-shape dict — because
-deciding the wire/response shape is the whitelisted function's job, not
-this method's.
-
-`list_page()` takes `distinct=True` too, and then `total` counts the
-distinct combinations (the same thing the pages list), not every matching
-row.
-
-### 2.8 `await arc.relay.count(table, filters=...)`
+### 2.7 `await arc.relay.count(table, filters=...)`
 
 **What it does:** Just the count, no rows.
 
@@ -499,7 +477,23 @@ row.
 n = await arc.relay.count("employee", filters={"status": "Active"})
 ```
 
-### 2.9 `await arc.relay.aggregate(table, ...)`
+**For a "page 3 of 12" screen**, call `list()` and `count()` with the same
+filters. Keep the filters in one variable so the two cannot drift apart:
+
+```python
+filters = {"status": "Active"}
+rows = await arc.relay.list("employee", filters, ["full_name"], order_by=["full_name"], limit=20, offset=40)
+total = await arc.relay.count("employee", filters)
+```
+
+`count()` counts rows, not unique values. For the total behind a
+`distinct=True` list, count them with `sql_val()`:
+
+```python
+total = await arc.relay.sql_val('SELECT count(DISTINCT "department_id") FROM "employee"')
+```
+
+### 2.8 `await arc.relay.aggregate(table, ...)`
 
 **What it does:** `GROUP BY` + `count`/`sum`/`avg`/`min`/`max`.
 
@@ -523,7 +517,7 @@ by_dept = await arc.relay.aggregate(
 No `HAVING`, no `resolve()` inside an aggregate — deliberately bounded, see
 §7.
 
-### 2.10 `arc.relay.resolve(field, subfields, flat=True)`
+### 2.9 `arc.relay.resolve(field, subfields, flat=True)`
 
 **What it does:** Used INSIDE a `fields=[...]` list to pull extra columns
 off a related row through a `REFERENCE` field, in one query (a LEFT JOIN
@@ -580,7 +574,7 @@ whose reference is empty gives `None` for each flat key, and a dict of
 One hop only — `field` must be a plain `REFERENCE` column on the table
 you're querying, not a dotted path, and not another `resolve(...)`.
 
-### 2.11 `await arc.relay.sql(statement, *params)` / `sql_one` / `sql_val`
+### 2.10 `await arc.relay.sql(statement, *params)` / `sql_one` / `sql_val`
 
 **What it does:** The raw-SQL escape hatch, for the minority of queries the
 bounded engine above deliberately doesn't try to cover (complex joins,
@@ -596,7 +590,7 @@ row = await arc.relay.sql_one('SELECT * FROM "employee" WHERE id = $1', employee
 count = await arc.relay.sql_val('SELECT count(*) FROM "employee"')
 ```
 
-### 2.12 `arc.relay.all_columns(table)`
+### 2.11 `arc.relay.all_columns(table)`
 
 **What it does:** Returns every real column name on a table, as a plain
 list — for the (should-be-rare) case where you genuinely need the whole
@@ -607,7 +601,7 @@ next time the schema changes.
 fields = arc.relay.all_columns("employee")
 ```
 
-### 2.13 `await arc.relay.exists(table, filters, ...)`
+### 2.12 `await arc.relay.exists(table, filters, ...)`
 
 **What it does:** Answers a plain yes/no — does at least one row match?
 Same `filters` shape as `get()` (§2.5): a UUID/str means "by id," a dict means
@@ -869,6 +863,8 @@ async def get_employee(employee_id: str) -> dict:
 @arc.relay.whitelist(methods=["POST"], roles=["Guest"], path="/signup")
 async def public_signup(email: str, full_name: str) -> dict:
     return await arc.relay.save("employee", {"email": email, "full_name": full_name})
+    # the caller gets {"id": ...} only. Add output=[...] for more fields, and
+    # name only the ones this caller may see (§2.1)
 ```
 
 **Options:**
@@ -1106,7 +1102,7 @@ filer's file download is the in-tree example of both.
 
 ## 7. The Query Engine — Filters, in Full
 
-Every `filters={...}` dict you pass to `get`/`list`/`list_page`/`count`/
+Every `filters={...}` dict you pass to `get`/`list`/`count`/
 `aggregate`/`save`/`save_many` follows the same rules.
 
 ### 7.1 The basics
@@ -1181,14 +1177,14 @@ filters = {
   the one bounded exception.
 - `order_by`/`fields`/`group_by` only ever name plain columns on the table
   itself — no dotted paths, no implicit joins. The only way to pull data
-  from a related row is `arc.relay.resolve(...)` (§2.10), explicitly, one
+  from a related row is `arc.relay.resolve(...)` (§2.9), explicitly, one
   hop.
 - `aggregate()` has no `HAVING` and no `resolve()`.
 - Size limits, each a `QueryError` when exceeded: at most **5** `order_by`
   fields, **10** `aggregates`, **10** `any_of` branches.
 
 If you need something outside these bounds, that's what `arc.relay.sql(...)`
-(§2.11) is for.
+(§2.10) is for.
 
 ### 7.5 Custom computed fields — `FieldResolver`
 
@@ -1627,7 +1623,7 @@ list of messages is in [relay-error-catalog.md](relay-error-catalog.md).
 
 | Key                          | Default | What it controls |
 |-------------------------------|---------|---------------------|
-| `relay_list_default_limit`    | 20      | Row cap for `list()`/`list_page()` when you don't pass `limit` |
+| `relay_list_default_limit`    | 20      | Row cap for `list()` when you don't pass `limit` |
 | `relay_list_max_limit`        | 1000    | Hard ceiling on any explicit `limit` you DO pass |
 | `relay_lock_timeout_seconds`  | 5.0     | How long `save(lock=True)` waits for a row another write holds before failing with a 409 `busy` (0 = never wait; a call's own `lock_timeout` overrides it). Also the most any `new_transaction=True` write started inside another write waits for a row lock |
 | `job_log_retention_days`      | 60      | How long `_job_log` rows are kept before pruning |
@@ -1786,6 +1782,8 @@ Postgres's own row lock and so also works across worker processes without
 - **Forgetting `roles=["Guest"]` for a genuinely public endpoint.** The
   default (`roles` omitted, or `["*"]`) means "any authenticated caller,"
   never public.
+- **Expecting `save()` to return the row, or `save_many()` a list.** You get
+  `{"id"}` and a count. Name what you need in `output=[...]`.
 
 ---
 
@@ -1793,13 +1791,13 @@ Postgres's own row lock and so also works across worker processes without
 
 | I want to…                                          | Use this                                          |
 |---------------------------------------------------------|------------------------------------------------------|
-| Insert or update one row                                  | `await arc.relay.save(table, data, ...)`             |
+| Insert or update one row                                  | `await arc.relay.save(table, data, ...)` → `{"id"}`  |
+| Get fields back from a save                                | `save(..., output=[...])` / `save_many(..., output=[...])` |
 | Soft-delete one row                                        | `await arc.relay.delete(table, id, ...)`             |
-| Insert/update many rows, one transaction                   | `await arc.relay.save_many(table, rows, ...)`        |
+| Insert/update many rows, one transaction                   | `await arc.relay.save_many(table, rows, ...)` → `{"count", "message"}` |
 | Soft-delete many rows, one transaction                     | `await arc.relay.delete_many(table, ids, ...)`       |
 | Fetch exactly one row                                       | `await arc.relay.get(table, filters, fields)`        |
 | Fetch multiple rows                                         | `await arc.relay.list(table, filters, fields, order_by=...)` |
-| Fetch rows AND a total count                                | `await arc.relay.list_page(table, ...)`              |
 | Just a count                                                 | `await arc.relay.count(table, filters=...)`          |
 | Just a yes/no — does at least one row match                  | `await arc.relay.exists(table, filters)`             |
 | GROUP BY + count/sum/avg/min/max                             | `await arc.relay.aggregate(table, ...)`              |
@@ -1841,11 +1839,11 @@ site.
   Every CLI path (authn commands, routines) records `cli:<os user>@<host>`, a
   re-run abandoned job keeps who queued it, and scheduled jobs record
   `cron:<task>`.
-- **Argument mistakes are caught early with a clear message** (§2.5, §2.10).
+- **Argument mistakes are caught early with a clear message** (§2.5, §2.9).
   A non-dict `filters`, a non-list `fields` or `order_by`, an alias that is
   not a plain identifier, or two columns on one output key raises a
   `QueryError` naming the mistake. A list/dict pair given in the wrong order
-  to `get`, `list` or `list_page` is put right.
+  to `get` or `list` is put right.
 - **A Struct payload parameter beside any non-injected parameter is refused
   at registration** (§5.2): the other parameter could never receive a
   value. Tests: `tests/test_whitelist_payload_params.py`.
