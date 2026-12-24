@@ -320,6 +320,9 @@ def test_a_streams_work_is_one_transaction(monkeypatch):
         ("-- note\n  update t SET a = 1", True),
         ("/* x */ INSERT INTO t VALUES (1)", True),
         ("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", True),
+        ("SELECT id FROM t WHERE a = 1\n ORDER BY id FOR UPDATE", True),
+        ("select id from t for no key update skip locked", True),
+        ("SELECT 'waiting for updates' FROM t", False),
     ],
 )
 def test_which_raw_sql_counts_as_a_write(statement, writes):

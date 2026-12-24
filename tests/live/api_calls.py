@@ -146,6 +146,14 @@ def register_functions():
         return {}
 
     @api
+    async def row_lock(n):
+        """Read a number under a row lock, wait, write it back plus one."""
+        found = await arc.relay.sql("select id, customer from trialorder where number = $1 for update", n + "-a")
+        await asyncio.sleep(0.05)
+        await arc.relay.save("trialorder", {"id": found[0]["id"], "customer": str(int(found[0]["customer"]) + 1)})
+        return {}
+
+    @api
     async def same_lock_again(n):
         async def one(i):
             async with arc.relay.lock(f"again:{n}"):
@@ -258,6 +266,10 @@ async def main(check):
     answers = sorted(r.status_code for r in await asyncio.gather(*(call("only_one", "only_one") for _ in range(6))))
     got = answers, len(await orders("only_one"))
     check("lock, count, insert: one of 6 callers gets in", got == ([200] + [409] * 5, 1), got)
+    await arc.relay.save("trialorder", {"number": "row_lock-a", "customer": "0"})
+    await asyncio.gather(*(call("row_lock", "row_lock") for _ in range(5)))
+    got = await arc.pgdb.fetch_val("select customer from trialorder where number = 'row_lock-a'")
+    check("SELECT ... FOR UPDATE keeps its lock until the call ends: 5 callers count to 5", got == "5", got)
     got = await go("same_lock_again")
     check("the same lock again and side by side in one call", got[0] == 200 and len(got[1]) == 6, got)
     got = await go("match_on")

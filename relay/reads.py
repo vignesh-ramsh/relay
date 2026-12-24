@@ -62,14 +62,15 @@ _UNSET_LIMIT = object()
 
 _CHANGES_DATA = re.compile(
     r"(?:\s|\(|--[^\n]*\n|/\*.*?\*/)*"
-    r"(?:(?:insert|update|delete|merge)\b|with\b.*?\b(?:insert\s+into|update\s+(?:only\s+)?[\w\"]|delete\s+from|merge\s+into))",
+    r"(?:(?:insert|update|delete|merge)\b|(?:select|with)\b.*?\bfor\s+(?:no\s+key\s+)?update\b|with\b.*?\b(?:insert\s+into|update\s+(?:only\s+)?[\w\"]|delete\s+from|merge\s+into))",
     re.IGNORECASE | re.DOTALL,
 )
 
 
 def _changes_data(statement: str) -> bool:
     """Whether a raw statement writes, so that it opens an API call's transaction. Told from its first word (or
-    what follows a WITH). A false yes only means the call gets its transaction a little early."""
+    what follows a WITH). SELECT ... FOR UPDATE counts too: outside the transaction its locks would be gone as soon as
+    it returned, before the write they are there to protect. A false yes only means the call gets its transaction a little early."""
     return _CHANGES_DATA.match(statement) is not None
 
 
@@ -403,8 +404,8 @@ class ReadsMixin:
         parameters always bound, exactly like every other primitive in this
         system; there is no string-formatting path anywhere in ARC's SQL.
 
-        In an API call a statement that changes data (INSERT, UPDATE, DELETE, MERGE) is part of the call's
-        transaction like any save(); new_transaction=True makes it commit on its own."""
+        In an API call a statement that changes data (INSERT, UPDATE, DELETE, MERGE) or locks rows to change them
+        (SELECT ... FOR UPDATE) is part of the call's transaction like any save(); new_transaction=True makes it commit on its own."""
         async with self._connection(new_transaction=new_transaction, write=_changes_data(statement)) as conn:
             rows = await conn.fetch(statement, *params)
         return [dict(r) for r in rows]

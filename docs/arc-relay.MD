@@ -592,7 +592,9 @@ count = await arc.relay.sql_val('SELECT count(*) FROM "employee"')
 
 In an API call, a statement that starts with `INSERT`, `UPDATE`, `DELETE` or
 `MERGE` (or a `WITH` containing one) is part of the call's transaction like
-any `save()` (§5.4a).
+any `save()` (§5.4a). So is a `SELECT ... FOR UPDATE` (or `FOR NO KEY UPDATE`):
+its row locks are kept until the call ends, which makes "read, check, then
+save" safe against another call doing the same.
 
 ### 2.11 `arc.relay.all_columns(table)`
 
