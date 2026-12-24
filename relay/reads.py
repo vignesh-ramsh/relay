@@ -14,6 +14,7 @@ the single shared RelayProvider instance everywhere, including
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from uuid import UUID
 
@@ -57,6 +58,19 @@ MAX_LIST_LIMIT = 1000
 # (self._list_default_limit), not a fixed value known at class-definition
 # time.
 _UNSET_LIMIT = object()
+
+
+_CHANGES_DATA = re.compile(
+    r"(?:\s|\(|--[^\n]*\n|/\*.*?\*/)*"
+    r"(?:(?:insert|update|delete|merge)\b|with\b.*?\b(?:insert\s+into|update\s+(?:only\s+)?[\w\"]|delete\s+from|merge\s+into))",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _changes_data(statement: str) -> bool:
+    """Whether a raw statement writes, so that it opens an API call's transaction. Told from its first word (or
+    what follows a WITH). A false yes only means the call gets its transaction a little early."""
+    return _CHANGES_DATA.match(statement) is not None
 
 
 class ReadsMixin:
@@ -387,18 +401,21 @@ class ReadsMixin:
         """The raw-SQL escape hatch (docs/arc.MD §3.4) for the ~20% of
         queries the bounded engine above deliberately doesn't try to cover —
         parameters always bound, exactly like every other primitive in this
-        system; there is no string-formatting path anywhere in ARC's SQL."""
-        async with self._connection(new_transaction=new_transaction) as conn:
+        system; there is no string-formatting path anywhere in ARC's SQL.
+
+        In an API call a statement that changes data (INSERT, UPDATE, DELETE, MERGE) is part of the call's
+        transaction like any save(); new_transaction=True makes it commit on its own."""
+        async with self._connection(new_transaction=new_transaction, write=_changes_data(statement)) as conn:
             rows = await conn.fetch(statement, *params)
         return [dict(r) for r in rows]
 
     async def sql_one(
         self, statement: str, *params: Any, new_transaction: bool = False
     ) -> dict | None:
-        async with self._connection(new_transaction=new_transaction) as conn:
+        async with self._connection(new_transaction=new_transaction, write=_changes_data(statement)) as conn:
             row = await conn.fetchrow(statement, *params)
         return dict(row) if row else None
 
     async def sql_val(self, statement: str, *params: Any, new_transaction: bool = False) -> Any:
-        async with self._connection(new_transaction=new_transaction) as conn:
+        async with self._connection(new_transaction=new_transaction, write=_changes_data(statement)) as conn:
             return await conn.fetchval(statement, *params)

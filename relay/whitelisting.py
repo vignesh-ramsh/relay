@@ -565,12 +565,18 @@ class WhitelistingMixin:
             that coroutine itself and turns each publish() call plus the
             final return value into the sequence of chunks sent out.
 
+        What either one writes is one transaction, like an API call's. For a coroutine it is committed before
+        the final value is sent, so that value means "saved"; the work goes on, and is saved, if the client
+        leaves. For a generator it is committed after the last chunk, and undone if the client leaves first.
+        A progress message says nothing about the commit: a loop that reports each row as saved must save it
+        with `new_transaction=True`. Over GET nothing is saved at all (§5.4), so such a function needs POST.
+
         Both cases return the identical RelayStream wrapper — Gateway (and
         arc.relay.call()'s own fallback) don't need to know or care which
         kind of source produced it.
         """
         if inspect.iscoroutine(source):
-            return RelayStream(self._drive_coroutine(source))
+            return RelayStream(self._drive_coroutine(source), owns_transaction=True)
         return RelayStream(source)
 
     async def _drive_coroutine(self, coro: Any):
@@ -586,7 +592,15 @@ class WhitelistingMixin:
         queue: asyncio.Queue = asyncio.Queue()
         token = _active_stream.set(queue)
         try:
-            task = asyncio.ensure_future(coro)
+            joins = self._transaction_open() or self._joinable_scope() is not None or _dry_run.get()
+
+            async def work() -> Any:
+                if joins:  # arc.relay.call() from a job or an API: part of that one's transaction
+                    return await coro
+                return await self.run_in_transaction(lambda: coro)
+
+            # Tracked: it outlives this generator when the client leaves, and nothing else would refer to it.
+            task = self._track_task(asyncio.ensure_future(work()))
             get_next = asyncio.ensure_future(queue.get())
             try:
                 while True:
@@ -604,6 +618,9 @@ class WhitelistingMixin:
                         return
             finally:
                 get_next.cancel()
+                if joins and not task.done():  # the transaction it writes to is about to end without it
+                    task.cancel()
+                    await asyncio.wait({task})
         finally:
             _active_stream.reset(token)
 
@@ -838,7 +855,11 @@ class WhitelistingMixin:
             ctx_token = _call_context.set(call_ctx)
             try:
                 with _span_cm:
-                    result = await wf.fn(**kwargs)
+                    if dry_run_signal:  # every write rolls itself back; there is nothing to commit
+                        result = await wf.fn(**kwargs)
+                    else:
+                        async with self._request_transaction():
+                            result = await wf.fn(**kwargs)
             except RelayError as exc:
                 if exc.public_message != exc.message:
                     # an internal fault, or a detail the caller must not see: the gateway answers it
@@ -879,9 +900,19 @@ class WhitelistingMixin:
                 async def _dry_run_scoped(stream: RelayStream):
                     inner_token = _dry_run.set(dry_run_signal)
                     inner_ctx_token = _call_context.set(call_ctx)
+                    # A generator writes while it is being sent, so its transaction spans the sending.
+                    one_transaction = (
+                        contextlib.nullcontext()
+                        if dry_run_signal or stream.owns_transaction
+                        else self._request_transaction()
+                    )
                     try:
-                        async for chunk in stream:
-                            yield chunk
+                        async with one_transaction:
+                            try:
+                                async for chunk in stream:
+                                    yield chunk
+                            finally:
+                                await stream.aclose()
                     finally:
                         _dry_run.reset(inner_token)
                         _call_context.reset(inner_ctx_token)

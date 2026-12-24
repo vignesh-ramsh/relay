@@ -338,14 +338,22 @@ class RelayStream:
         like calling any other function that just returns its result.
     """
 
-    def __init__(self, source: Any) -> None:
+    def __init__(self, source: Any, *, owns_transaction: bool = False) -> None:
         self._source = source.__aiter__() if hasattr(source, "__aiter__") else source
+        # The work behind it already runs in a transaction of its own (a coroutine: see _drive_coroutine).
+        self.owns_transaction = owns_transaction
 
     def __aiter__(self) -> "RelayStream":
         return self
 
     async def __anext__(self) -> Any:
         return await self._source.__anext__()
+
+    async def aclose(self) -> None:
+        """Ends the source now (its `finally` blocks run here), not whenever it is garbage collected."""
+        close = getattr(self._source, "aclose", None)
+        if close is not None:
+            await close()
 
 
 @dataclass(frozen=True)

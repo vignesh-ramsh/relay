@@ -590,6 +590,10 @@ row = await arc.relay.sql_one('SELECT * FROM "employee" WHERE id = $1', employee
 count = await arc.relay.sql_val('SELECT count(*) FROM "employee"')
 ```
 
+In an API call, a statement that starts with `INSERT`, `UPDATE`, `DELETE` or
+`MERGE` (or a `WITH` containing one) is part of the call's transaction like
+any `save()` (§5.4a).
+
 ### 2.11 `arc.relay.all_columns(table)`
 
 **What it does:** Returns every real column name on a table, as a plain
@@ -637,6 +641,10 @@ understanding once, rather than re-explaining per method:
   not-yet-committed changes, for instance. Pass `new_transaction=True` to
   opt OUT of that sharing — for work that should succeed or fail
   independently of whatever it was called from.
+- **One run is one transaction (§5.4a).** In an API call, a job, an `arc`
+  command, a routine or a stream, every write joins the run's transaction,
+  and every read after the first write sees what the run has written.
+  `new_transaction=True` opts a single write out.
 - **Filters always validate against the real schema.** An unknown column
   name, or an unsupported operator, always raises `QueryError` — never
   silently ignored, never a query that quietly returns nothing.
@@ -985,6 +993,71 @@ curious `curl` GET against a write endpoint can never actually persist
 anything. The response also gets an `X-Dry-Run: true` header so nothing
 pretends a real write happened when it didn't.
 
+### 5.4a One run, one transaction
+
+Everything a function writes through `arc.relay` is saved together when it
+returns, or not at all if it raises. There is nothing to declare, and the
+rule is the same wherever the function runs: an API call, a background or
+scheduled job, an `arc` command (`arc perform` and any command that uses
+`arc.runtime.run_async`), a routine of `arc pgdb migrate`, or the work behind
+`arc.relay.stream(...)`.
+
+```python
+@arc.relay.whitelist(methods=["POST"], roles=["Sales"])
+async def create_order(customer: str, items: list) -> dict:
+    order = await arc.relay.save("salesorder", {"customer": customer})
+    await arc.relay.save_many("orderitem", [{**i, "order": order["id"]} for i in items])
+    arc.relay.enqueue(send_confirmation, str(order["id"]))
+    return order            # commit: the order, its items and the job
+```
+
+- The transaction starts at the first write, so a function that only reads
+  never holds one.
+- An error you catch yourself undoes only the write that raised it.
+- `after_commit`/`on_rollback` hooks run once, at the end, in the order of
+  the writes. Jobs are sent then too (§8.1).
+- `arc.relay.lock()` taken in a call that writes is kept until the commit.
+- `await arc.relay.on_commit(callback)` runs an async callback after the
+  commit, for example to clear a cache. It returns `False`, and does
+  nothing, when no transaction is open.
+
+**What must survive an error needs `new_transaction=True`**: a wrong-password
+count, a used-up one-time link. Do it before the call changes the same row:
+afterwards the independent write waits for the call's own lock and ends in a
+409 `busy` (after `relay_lock_timeout_seconds`).
+
+**Don't do slow work between a write and the return.** The connection and the
+row locks are held until then, and PostgreSQL ends a transaction left idle for
+`pgdb_idle_in_transaction_timeout_ms`. Do it before the first write, or in a job.
+
+**Long work saves step by step, with the same option.** An import that must
+show its progress, or keep the rows that did go in, passes
+`new_transaction=True` to each `save()`. If it does so for all of them, no
+transaction is ever held open, however long it runs:
+
+```python
+async def import_rows(job_id, rows):
+    for i, row in enumerate(rows):
+        await arc.relay.save("employee", row, new_transaction=True)
+        await arc.relay.save("import", {"id": job_id, "done": i + 1}, new_transaction=True)
+```
+
+- Use it for a **status or progress row** too: saved the normal way, nobody
+  sees it before the end, and a `"failed"` written just before re-raising is
+  undone with the rest.
+- Use it when each step also does something **a rollback cannot undo**, such as
+  deleting a file or calling another system.
+- Do not save the same row both ways in one run: the independent save would wait
+  for the run's own lock (409 `busy`).
+
+**A command that never ends** (a listener) must save this way as well: its
+transaction would otherwise never be committed.
+
+**Not covered:** `arc.pgdb.*` called directly (its own connection), `arc
+console`, and a script of your own that calls `arc.boot()` itself: Arc cannot
+tell where its work ends, so each write there commits by itself. A GET stays a
+dry run (§5.4). Tests: `tests/test_request_transaction.py`.
+
 ### 5.5 Role checks — how "roles" is actually evaluated
 
 - `roles=["*"]` (or the implicit default when you don't pass `roles` at
@@ -1063,11 +1136,23 @@ real result at the end:
 async def long_import():
     async def do_it():
         for i, row in enumerate(rows_to_import):
-            await arc.relay.save("employee", row)
+            await arc.relay.save("employee", row, new_transaction=True)  # each row is saved at once
             await arc.relay.publish("progress", done=i, total=len(rows_to_import))
         return {"ok": True, "imported": len(rows_to_import)}
     return arc.relay.stream(do_it())
 ```
+
+**What a stream saves** follows the same rule as everything else (§5.4a):
+
+- **A coroutine (B)** is one transaction. Its final value is sent after the
+  commit, so receiving it means "saved". If the client leaves, the work goes on
+  and is saved. A `publish()` is sent before the commit: report a row as saved
+  only if it was saved with `new_transaction=True`, as above.
+- **A generator (A)** is committed after its last chunk, and undone if the
+  client leaves first. Use it for reading; a slow client would keep its
+  transaction open. One that only reads opens no transaction.
+- **Over GET nothing is saved**, `new_transaction=True` included (§5.4): a stream
+  that writes needs `methods=["POST"]`.
 
 Called any OTHER way (`arc.relay.call()`, no Gateway installed) — there's
 no live connection to push chunks down, so the caller just gets the final
@@ -1285,6 +1370,15 @@ Durability here means "survives this process crashing, provided some
 long-running Gateway process is around to notice and reap it" — a
 project that never runs Gateway at all (pure CLI/worker deployment, no
 `lineup` either) would have nothing polling for abandoned rows.
+
+**The job is saved with your data.** In an API function or a job (§5.4a), or a hook of
+any write, the job's `_job_log` row is inserted by the same transaction as the
+data. Both are saved or neither is, whenever the process dies; and if the job
+cannot be recorded, the save fails too. The job is sent after the commit, so in
+an API function or a job awaiting the Task returns at once, and waiting there for the
+job's *result* never works. (Arguments that cannot be stored as JSON are the
+exception: that job's row is written just after the commit.) A job may run
+twice after a crash, so it must be safe to repeat.
 
 **Dispatch waits for the enclosing write.** Called from inside a write
 (a `validate`/`before_save`/`after_save`/`before_delete`/`after_delete`
@@ -1521,6 +1615,10 @@ same name again inside its own `async with` raises `RuntimeError` at once,
 instead of waiting for itself. `save()` with `match_on` takes such a lock
 too, so a hook must not `save()` the same `match_on` values on the same
 table again from inside that save.
+
+**In an API call or job that has written something**, the lock is kept until the
+run's transaction ends (§5.4a): released earlier, the next caller could not
+see what was written under it.
 
 If your deployment runs more than one worker process (it almost certainly
 does), install `redix` for this to mean what it sounds like it means.
@@ -1819,6 +1917,7 @@ Postgres's own row lock and so also works across worker processes without
 | Run something in the background                                     | `arc.relay.enqueue(fn, *args, queue=...)`            |
 | Declare a schedulable/durable background task                       | `@arc.relay.task(queue=..., cron=..., timeout=...)`  |
 | Make a worker listen on an ad hoc queue                              | `arc.relay.declare_queue(queue)`                     |
+| Run something once the transaction has committed                       | `await arc.relay.on_commit(callback)`                |
 | Am I inside an unfinished write?                                     | `arc.relay.in_write_transaction()`                   |
 | Cache a value                                                          | `await arc.relay.cache_set/get/delete(key, ...)`     |
 | Prevent two callers from racing                                        | `async with arc.relay.lock(name):`                   |

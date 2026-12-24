@@ -18,6 +18,7 @@ def _mixin(setting=None):
         return values[key]
 
     m._kernel = types.SimpleNamespace(settings=types.SimpleNamespace(get=get))
+    m.run_in_transaction = lambda call: call()  # TransactionsMixin's: these tests are about the time limit
     return m
 
 

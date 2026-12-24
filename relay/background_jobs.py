@@ -43,6 +43,8 @@ from .ambient import (
     _dry_run,
     _postcommit_queue,
     _postcommit_waiters,
+    _request_scope,
+    _write_frame,
 )
 from .shapes import CallContext
 
@@ -85,19 +87,39 @@ class _EnqueuedTask(asyncio.Task):
 
     A job enqueued from inside a write (a validate / before_save / after_save hook) only starts once that
     write ends, so awaiting it from inside the same write waits on itself. Awaiting it there raises at once
-    instead of hanging. Awaiting it anywhere else (after_commit, an API handler, another request) is normal."""
+    instead of hanging. Awaiting it anywhere else (after_commit, another request) is normal.
+
+    In an API function, outside any hook, the job is saved with the call's transaction and sent after it.
+    There is nothing to wait for and nothing wrong with asking, so awaiting it there returns at once."""
 
     _arc_waiters: Any = None
 
     def __await__(self):
         waiters = self._arc_waiters
         if waiters is not None and not waiters.resolved and _postcommit_waiters.get() is waiters:
+            if _directly_in_request(waiters):
+                return iter(())
             raise RuntimeError(
                 "awaited the Task from arc.relay.enqueue() inside the write that queued it — the job only "
                 "starts once that write commits, so this would wait forever. Don't await it here (the job "
                 "is still queued, and its failures are logged), or enqueue it from an after_commit hook."
             )
         return super().__await__()
+
+
+def _directly_in_request(waiters: Any) -> bool:
+    """In an API function itself, not in a hook of one of its writes."""
+    scope = _request_scope.get()
+    return scope is not None and scope.waiters is waiters and _write_frame.get() is None
+
+
+def _storable(payload: dict) -> bool:
+    """Whether `payload` can be saved in the JSONB column. Asked before the row joins the caller's
+    transaction, where a value Postgres refuses would fail the caller's own save."""
+    try:
+        return b"\\u0000" not in arc.codec.encode(payload)
+    except Exception:  # noqa: BLE001 - whatever the encoder raises, the answer is no
+        return False
 
 
 def _durable_job_reference(fn: Any) -> tuple[str, str] | None:
@@ -157,6 +179,7 @@ class BackgroundJobsMixin:
     # reasoning behind each of these.
     _kernel: Any
     _background_tasks: set[asyncio.Task]
+    _job_tasks: set[asyncio.Task]
     _loading_plugin: str | None
     _worker_id: str
     _reap_task: asyncio.Task | None
@@ -175,7 +198,7 @@ class BackgroundJobsMixin:
     async def _run_with_job_deadline(
         self, call: Callable[[], Awaitable[Any]], fn: Any = None
     ) -> Any:
-        """Runs `call()` under the job time limit: `fn`'s own `@arc.relay.task(timeout=...)` if it
+        """Runs `call()` as one transaction (all of the job's writes, or none) under the job time limit: `fn`'s own `@arc.relay.task(timeout=...)` if it
         declared one, else `relay_job_timeout_seconds`. On expiry the job is cancelled (so every
         `async with arc.pgdb.acquire()` inside it gives its connection back) and TimeoutError is
         raised with a message that says why, for the _job_log row."""
@@ -185,11 +208,11 @@ class BackgroundJobsMixin:
         else:
             limit, source = self._job_timeout_seconds(), JOB_TIMEOUT_KEY
         if limit is None:
-            return await call()
+            return await self.run_in_transaction(call)
         deadline = asyncio.timeout(limit)
         try:
             async with deadline:
-                return await call()
+                return await self.run_in_transaction(call)
         except TimeoutError:
             if not deadline.expired():
                 raise  # the job's own timeout, not ours
@@ -201,6 +224,17 @@ class BackgroundJobsMixin:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
         return task
+
+    def _track_job(self, task: asyncio.Task) -> asyncio.Task:
+        self._job_tasks.add(task)
+        task.add_done_callback(self._job_tasks.discard)
+        return task
+
+    async def wait_for_enqueued(self) -> None:
+        """Waits until every job enqueued in this process has been handed over (without lineup: has run). A
+        command calls it before it exits; a job cut off there would only start once a reaper found its row."""
+        while self._job_tasks:
+            await asyncio.wait(set(self._job_tasks))
 
     def _start_gated(self, coro: Awaitable[Any], waiters: Any) -> asyncio.Task:
         """Starts a job body that may wait on `waiters` (the enclosing write) before dispatching."""
@@ -309,6 +343,8 @@ class BackgroundJobsMixin:
         _dry_run.set(False)
         _postcommit_queue.set(None)
         _postcommit_waiters.set(None)
+        _request_scope.set(None)
+        _write_frame.set(None)
         _active_stream.set(None)
 
     def register_tasks(self, tasks_dir: str | Path) -> None:
@@ -398,7 +434,7 @@ class BackgroundJobsMixin:
         API handler, a CLI, a job, and in `after_commit` / `on_rollback`
         hooks (the write is over by then, so a wait cannot deadlock)."""
         waiters = _postcommit_waiters.get()
-        return waiters is not None and not waiters.resolved
+        return waiters is not None and not waiters.resolved and not _directly_in_request(waiters)
 
     def enqueue(
         self, fn: Callable[..., Awaitable[Any]], *args: Any, queue: str = "default", **kwargs: Any
@@ -482,9 +518,17 @@ class BackgroundJobsMixin:
         path's `_job_log` row records `request_id`/`triggered_by`, so the
         trail survives even after the process that queued the job is gone.
 
-        DISPATCH TIMING when called from inside an active write (a hook):
-        none of the four paths above actually dispatch until the OUTERMOST
-        write's real fate is known — committed or rolled back. Building the
+        SAVED WITH THE DATA: in an API function, a job, or a hook of any write, the
+        `_job_log` row of paths 1-3 is inserted by that same transaction, just
+        before it commits. The data and its job are saved together or not at
+        all, whatever dies in between; and if the row cannot be saved, neither
+        is the data. (Arguments that cannot be stored as JSON, and a dry run,
+        keep the older order: the row is written right after the commit.) The
+        rest of the dispatch follows the commit, as described next.
+
+        DISPATCH TIMING when called from inside an API call or an active write:
+        none of the durable paths above dispatch until the OUTERMOST
+        transaction's real fate is known — committed or rolled back. Building the
         Redis message / durable row eagerly, before that, used to mean a
         rolled-back write could still leave a job queued for data that was
         never persisted (docs/"Missing Failure-Mode Audits", item 19). The
@@ -492,13 +536,16 @@ class BackgroundJobsMixin:
         holds a strong reference from the moment this call returns), but
         its body waits on a future the enclosing write resolves the instant
         its transaction block exits — see ambient.py's _postcommit_waiters
-        and transactions.py's _postcommit_scope. Called with no active
-        write in progress (the overwhelmingly common case — an API handler,
-        a CLI, a background job itself), there is nothing to wait for and
+        and transactions.py's _postcommit_scope. Called with no transaction
+        to belong to (`arc console`, a script of your own), there is nothing to wait for and
         dispatch starts immediately, exactly as before. The same holds from a
         table's own `after_commit` / `on_rollback` hook: the write has ended
         by then, so a job enqueued there is dispatched at once — that is the
         way to run follow-up work once the data is durable.
+
+        In an API function or a job, awaiting the returned Task returns at once: the job
+        is recorded, and is sent when the function has returned. Do not wait
+        there for the job's RESULT; it cannot start before the call ends.
 
         Do NOT `await` the returned Task from inside a write (before_save,
         after_save, validate ...): it only finishes once the write commits,
@@ -510,50 +557,38 @@ class BackgroundJobsMixin:
         go through that check, so they still must not be used there."""
         waiters = _postcommit_waiters.get()
 
-        def _await_gate() -> "asyncio.Future | None":
+        def _await_gate(row: dict | None = None) -> Any:
             # No write in progress, or the write has already ended (this call
             # came from its own after_commit / on_rollback hook): nothing to
             # wait for, dispatch now. A gate created after the write resolved
             # would never be woken, and the job would silently never run.
             if waiters is None or waiters.resolved:
                 return None
-            fut = asyncio.get_running_loop().create_future()
-            waiters.append(fut)
-            return fut
+            gate = self._new_gate(waiters)
+            if row is not None and row["payload"] is not None and _storable(row["payload"]):
+                gate.row = row  # saved by the transaction itself, see _store_queued_jobs()
+            return gate
 
         if self._kernel.has("lineup"):
             lineup = self._kernel.get("lineup")
-            if lineup.is_task(fn):
-                coro = lineup.enqueue(fn, *args, **kwargs)
-            else:
-                lineup.check_resolvable(
-                    fn
-                )  # raises TypeError here, synchronously, before any Task exists
-                coro = lineup.enqueue_by_path(fn, *args, queue=queue, **kwargs)
-
-            gate = _await_gate()
+            # Raises TypeError here, synchronously, before any Task exists, if `fn` can't be found again by
+            # a worker process.
+            job = lineup.prepare_job(fn, args, kwargs, queue=queue)
+            gate = _await_gate(job.row)
 
             async def _handoff() -> Any:
-                if gate is not None:
-                    committed = await gate
-                    if not committed:
-                        # `coro` (lineup.enqueue()/enqueue_by_path(), built
-                        # above but never run — a coroutine's body doesn't
-                        # execute until awaited) must be closed explicitly
-                        # here, or Python logs a "coroutine was never
-                        # awaited" warning once it's garbage-collected.
-                        coro.close()
-                        return None
+                if gate is not None and not await gate:
+                    return None
                 # Only pushes a message to Redis — but it still must not
                 # run holding the enclosing write's DB connection, and a
                 # handoff during a GET must not be silently dry-run'd into
                 # doing nothing. Same detachment as the fallback below.
                 self._detach_request_scoped_state()
-                return await coro
+                return await lineup.dispatch_job(job, stored=gate is not None and gate.stored is not None)
 
             # _track_task: most callers drop the returned Task — without a
             # strong reference here it could be GC-cancelled mid-handoff.
-            task = self._start_gated(_handoff(), waiters if gate is not None else None)
+            task = self._track_job(self._start_gated(_handoff(), waiters if gate is not None else None))
 
             def _on_enqueue_done(t: asyncio.Task) -> None:
                 if t.cancelled():
@@ -584,19 +619,28 @@ class BackgroundJobsMixin:
                 "args": list(args),
                 "kwargs": kwargs,
             }
-            gate = _await_gate()
+            row = {
+                "task_name": f"{module_path}.{qualname}",
+                "queue": queue,
+                "executor": "relay",
+                "job_type": "Task",
+                "queued_by": module_path.split(".")[0] or None,
+                "status": "Queued",
+                "payload": payload,
+                "request_id": call_ctx.request_id,
+                "triggered_by": actor,
+            }
+            gate = _await_gate(row)
 
             async def _run_durable() -> Any:
-                if gate is not None:
-                    committed = await gate
-                    if not committed:
-                        return None
+                if gate is not None and not await gate:
+                    return None
                 self._detach_request_scoped_state()
                 return await self._dispatch_durable_fallback(
-                    fn, args, kwargs, payload=payload, queue=queue, call_ctx=call_ctx, actor=actor
+                    fn, args, kwargs, row=row, stored=gate.stored if gate is not None else None
                 )
 
-            task = self._start_gated(_run_durable(), waiters if gate is not None else None)
+            task = self._track_job(self._start_gated(_run_durable(), waiters if gate is not None else None))
 
             def _on_durable_done(t: asyncio.Task) -> None:
                 if t.cancelled():
@@ -623,6 +667,9 @@ class BackgroundJobsMixin:
             status, error = "success", None
             try:
                 return await self._run_with_job_deadline(lambda: fn(*args, **kwargs), fn)
+            except asyncio.CancelledError:
+                status, error = "cancelled", "job was cancelled (process shutdown)"
+                raise
             except Exception as exc:
                 status, error = "failed", f"{type(exc).__name__}: {exc}"
                 raise
@@ -660,7 +707,7 @@ class BackgroundJobsMixin:
                         f"failed to write _job_log row for {fn.__name__}: {log_exc}", level="error"
                     )
 
-        task = self._track_task(asyncio.create_task(_run_and_log()))
+        task = self._track_job(self._track_task(asyncio.create_task(_run_and_log())))
 
         def _on_done(t: asyncio.Task) -> None:
             if t.cancelled():
@@ -682,12 +729,11 @@ class BackgroundJobsMixin:
         args: tuple,
         kwargs: dict,
         *,
-        payload: dict,
-        queue: str,
-        call_ctx: Any,
-        actor: str | None,
+        row: dict,
+        stored: dict | None = None,
     ) -> Any:
-        """Writes the Queued+payload row first — durable, reconstructable
+        """Writes the Queued+payload row first (unless the transaction the job
+        was queued in already did: `stored`) — durable, reconstructable
         by ANY process from the row alone, not just this one — then
         immediately self-claims and runs it in THIS process, for the same
         near-zero latency the plain fallback always had. If this process
@@ -702,26 +748,13 @@ class BackgroundJobsMixin:
         job outright over a failed logging-table write, the same
         "best-effort, must never mask the real outcome" posture the
         original _run_and_log() finally-block already used for logging."""
-        queued_at = arc.tz.utcnow()
         try:
             # pgdb.insert() strips "id" as a system column and lets
             # Postgres default-generate it — so the row's real id comes
             # back from the INSERT's own RETURNING *, not from anything
             # chosen up front.
-            inserted = await arc.pgdb.insert(
-                "_job_log",
-                {
-                    "task_name": f"{payload['module']}.{payload['qualname']}",
-                    "queue": queue,
-                    "executor": "relay",
-                    "job_type": "Task",
-                    "queued_by": payload["module"].split(".")[0] or None,
-                    "status": "Queued",
-                    "payload": payload,
-                    "queued_at": queued_at,
-                    "request_id": call_ctx.request_id,
-                    "triggered_by": actor,
-                },
+            inserted = stored or await arc.pgdb.insert(
+                "_job_log", {**row, "queued_at": arc.tz.utcnow()}
             )
         except Exception as exc:  # noqa: BLE001 - a logging-table outage must not lose the job
             self.log(
@@ -865,6 +898,10 @@ class BackgroundJobsMixin:
             for part in qualname.split("."):
                 target = getattr(target, part)
             return await self._run_with_job_deadline(lambda: target(*args, **kwargs), target)
+        except asyncio.CancelledError:
+            # Not an Exception: without this the row would say "success" for a job that was rolled back.
+            status, error = "cancelled", "job was cancelled (process shutdown)"
+            raise
         except Exception as exc:
             status, error = "failed", f"{type(exc).__name__}: {exc}"
             raise

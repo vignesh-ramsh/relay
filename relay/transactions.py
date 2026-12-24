@@ -17,17 +17,25 @@ one of several mixins RelayProvider (relay/__init__.py) inherits from;
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import math
 from typing import Any
 
+import arc
+
 from .ambient import (
     _MAX_WRITE_DEPTH,
+    PostcommitGate,
     PostcommitWaiters,
+    RequestScope,
+    WriteFrame,
     _active_conn,
     _postcommit_queue,
     _postcommit_waiters,
+    _request_scope,
     _write_depth,
+    _write_frame,
 )
 from .shapes import HookEvent, RelayError, _DryRunRollback
 
@@ -138,14 +146,197 @@ class TransactionsMixin:
                 ) from exc
             raise
 
+    @staticmethod
+    def _joinable_scope() -> RequestScope | None:
+        """The API call whose transaction a write made right here would join: none inside a hook (the write
+        that fired it is what it joins) or outside an API call."""
+        if _active_conn.get() is not None:
+            return None
+        scope = _request_scope.get()
+        return None if scope is None or scope.closed else scope
+
     @contextlib.asynccontextmanager
-    async def _connection(self, *, new_transaction: bool = False):
-        ambient = None if new_transaction else _active_conn.get()
-        if ambient is not None:
-            yield ambient
-            return
+    async def _connection(
+        self, *, new_transaction: bool = False, write: bool = False, savepoint: bool = True
+    ):
+        """The connection to use here, in this order: the write we are inside of (a hook); the API call's
+        transaction, which a `write` opens and a read only joins once it is open (so it sees what the call has
+        changed); otherwise one of our own."""
+        if not new_transaction:
+            ambient = _active_conn.get()
+            if ambient is not None:
+                yield ambient
+                return
+            scope = self._joinable_scope()
+            if scope is not None and (write or scope.conn is not None):
+                async with scope.lock:
+                    if scope.closed:
+                        raise RelayError(
+                            "the API call or job this work belongs to has already ended", status=500, code="request_ended", internal=True
+                        )
+                    await self._open_scope(scope)
+                    # A statement that fails, and whose error the function handles, must not take the rest
+                    # of the call's work with it (save() and the other writes set their own savepoint).
+                    async with scope.conn.transaction() if savepoint else contextlib.nullcontext():
+                        yield scope.conn
+                return
         async with self._psqldb.acquire() as conn:
-            yield conn
+            if not (new_transaction and self._transaction_open()):
+                yield conn
+                return
+            # Independent work started from inside a transaction runs on its own connection. If it touches a
+            # row that transaction has already changed, it waits for it, and it is waiting for us. Postgres
+            # cannot see that as a deadlock, so without a limit it waits forever.
+            previous = await conn.fetchval("SELECT current_setting('lock_timeout')")
+            milliseconds = max(1, math.ceil(self._lock_timeout * 1000))
+            await conn.execute("SELECT set_config('lock_timeout', $1, false)", f"{milliseconds}ms")
+            try:
+                yield conn
+            except Exception as exc:
+                if getattr(exc, "sqlstate", None) == _SQLSTATE_LOCK_NOT_AVAILABLE:
+                    raise RelayError(
+                        "this new_transaction=True write waited too long for a row that another write "
+                        "is still changing (often the very write whose hook started it) — it was "
+                        "cancelled; leave out new_transaction=True for that row, or try again.",
+                        status=409,
+                        code="busy",
+                        public=_BUSY_ROW,
+                    ) from exc
+                raise
+            finally:
+                with contextlib.suppress(Exception):
+                    await conn.execute("SELECT set_config('lock_timeout', $1, false)", previous)
+
+    @staticmethod
+    def _transaction_open() -> bool:
+        scope = _request_scope.get()
+        return _active_conn.get() is not None or (scope is not None and scope.conn is not None)
+
+    async def _open_scope(self, scope: RequestScope) -> None:
+        """Starts the run's transaction, if this is its first write. Called with `scope.lock` held."""
+        if scope.conn is not None:
+            return
+        connection_cm = self._psqldb.acquire()
+        conn = await connection_cm.__aenter__()
+        try:
+            transaction = conn.transaction()
+            await transaction.start()
+        except BaseException as exc:
+            await connection_cm.__aexit__(type(exc), exc, exc.__traceback__)
+            raise
+        scope.connection_cm, scope.conn, scope.transaction = connection_cm, conn, transaction
+
+    @contextlib.asynccontextmanager
+    async def _request_transaction(self):
+        """One run, one transaction. Everything the function writes through arc.relay commits together
+        when it returns, and none of it does if it raises; jobs it queued are saved in the same commit.
+        Nothing is opened for a call that never writes, and a new one is always independent of the one
+        around it.
+
+        `new_transaction=True` opts a single write out: it commits at once, whatever happens to the call."""
+        scope = RequestScope()
+        tokens = [
+            (var, var.set(value))
+            for var, value in (
+                (_request_scope, scope),
+                (_postcommit_queue, scope.deferred),
+                (_postcommit_waiters, scope.waiters),
+                (_write_frame, None),
+            )
+        ]
+        try:
+            try:
+                yield
+            except BaseException as exc:
+                await self._end_request(scope, exc)
+                raise
+            await self._end_request(scope, None)
+        finally:
+            for var, token in reversed(tokens):
+                var.reset(token)
+
+    async def run_in_transaction(self, call: Any) -> Any:
+        """`await call()` as one transaction, and its result. For the code that RUNS things (lineup's worker,
+        `arc` commands, pgdb's routines), so that what they run needs no transaction code of its own. Not
+        something a plugin calls to group its saves: they are grouped already."""
+        async with self._request_transaction():
+            return await call()
+
+    async def _end_request(self, scope: RequestScope, error: BaseException | None) -> None:
+        failed_here: BaseException | None = None
+        async with scope.lock:
+            try:
+                if error is None:
+                    if any(g.row is not None for g in scope.waiters):
+                        await self._open_scope(scope)
+                        await self._store_queued_jobs(scope.conn, scope.waiters)
+                    if scope.transaction is not None:
+                        await scope.transaction.commit()
+            except BaseException as exc:
+                error = failed_here = exc
+            finally:
+                scope.closed = True
+                if scope.conn is not None:
+                    if error is not None:
+                        # A commit that failed has already ended it; the pool resets the connection anyway.
+                        with contextlib.suppress(Exception):
+                            await scope.transaction.rollback()
+                    # `failed_here` is passed on so the pool can recognise a lost database and answer 503.
+                    try:
+                        await scope.connection_cm.__aexit__(
+                            type(failed_here) if failed_here else None,
+                            failed_here,
+                            failed_here.__traceback__ if failed_here else None,
+                        )
+                    except BaseException as exc:
+                        if exc is not failed_here:
+                            self.log(f"could not return a transaction's connection: {exc}", level="error")
+        for name, lock_cm in scope.held_locks.items():
+            try:
+                await lock_cm.__aexit__(None, None, None)
+            except Exception as exc:  # noqa: BLE001 - it expires by itself; the call's outcome is decided
+                self.log(f"could not release lock {name!r}: {exc}", level="warning")
+        scope.held_locks.clear()
+        # From here on the call's transaction is over: what an after_commit hook writes is its own.
+        _request_scope.set(None)
+        await self._resolve_postcommit_waiters(committed=error is None)
+        await self._flush_postcommit(scope.deferred, committed=error is None, error=error)
+        if failed_here is not None:
+            raise failed_here
+
+    async def _store_queued_jobs(self, conn: Any, gates: list) -> None:
+        """Inserts the `_job_log` rows of the jobs queued in this transaction, as part of it."""
+        waiting = [g for g in gates if isinstance(g, PostcommitGate) and g.row is not None and g.stored is None]
+        if not waiting:
+            return
+        now = arc.tz.utcnow()  # counted from here, not from when a slow function called enqueue()
+        rows = await self._psqldb.insert_many(
+            "_job_log", [{**g.row, "queued_at": now} for g in waiting], conn=conn
+        )
+        for gate, row in zip(waiting, rows):
+            gate.stored = row
+
+    async def on_commit(self, callback: Any) -> bool:
+        """Runs `await callback()` once the transaction this is called in has committed; never if it rolls
+        back. Returns False, without running or keeping it, when no transaction is open: the caller's data is
+        already saved. For work that must follow the commit, such as clearing a cache another request would
+        otherwise fill again with the old row. An error in it is logged: the data is saved by then."""
+        waiters = _postcommit_waiters.get()
+        if waiters is None or waiters.resolved or not self._transaction_open():
+            return False
+        gate = self._new_gate(waiters)
+        gate.callback = callback
+        return True
+
+    @staticmethod
+    def _new_gate(waiters: PostcommitWaiters) -> PostcommitGate:
+        gate = PostcommitGate(loop=asyncio.get_running_loop())
+        frame = _write_frame.get()
+        if frame is not None and frame.root is waiters:
+            frame.add(gate)
+        else:
+            waiters.append(gate)
+        return gate
 
     @contextlib.asynccontextmanager
     async def _write_transaction(self, *, new_transaction: bool = False):
@@ -160,38 +351,25 @@ class TransactionsMixin:
                 internal=True,
             )
         depth_token = _write_depth.set(depth + 1)
-        # A new_transaction write started from inside another write runs on its own connection. If it
-        # touches a row the outer write has already changed, it waits for the outer write, which is
-        # waiting for it. Postgres cannot see that as a deadlock, so without a limit it waits forever.
-        bound_wait = new_transaction and depth > 0
         try:
-            async with self._connection(new_transaction=new_transaction) as conn:
-                previous_lock_timeout = None
-                if bound_wait:
-                    previous_lock_timeout = await conn.fetchval("SELECT current_setting('lock_timeout')")
-                    milliseconds = max(1, math.ceil(self._lock_timeout * 1000))
-                    await conn.execute("SELECT set_config('lock_timeout', $1, false)", f"{milliseconds}ms")
+            async with self._connection(
+                new_transaction=new_transaction, write=True, savepoint=False
+            ) as conn:
                 token = _active_conn.set(conn)
+                waiters = _postcommit_waiters.get()
+                frame = WriteFrame(
+                    PostcommitWaiters() if waiters is None else waiters,
+                    None if new_transaction else _write_frame.get(),
+                )
+                frame_token = _write_frame.set(frame)
+                succeeded = False
                 try:
                     yield conn
-                except Exception as exc:
-                    if bound_wait and getattr(exc, "sqlstate", None) == _SQLSTATE_LOCK_NOT_AVAILABLE:
-                        raise RelayError(
-                            "this new_transaction=True write waited too long for a row that another write "
-                            "is still changing (often the very write whose hook started it) — it was "
-                            "cancelled; leave out new_transaction=True for that row, or try again.",
-                            status=409,
-                            code="busy",
-                            public=_BUSY_ROW,
-                        ) from exc
-                    raise
+                    succeeded = True
                 finally:
+                    _write_frame.reset(frame_token)
+                    frame.close(succeeded=succeeded)
                     _active_conn.reset(token)
-                    if previous_lock_timeout is not None:
-                        with contextlib.suppress(Exception):
-                            await conn.execute(
-                                "SELECT set_config('lock_timeout', $1, false)", previous_lock_timeout
-                            )
         finally:
             _write_depth.reset(depth_token)
 
@@ -233,8 +411,9 @@ class TransactionsMixin:
         `outermost` is computed BEFORE _write_transaction() runs, since
         that is what sets _active_conn in the first place; new_transaction
         =True always means outermost, because it acquires its own separate
-        connection and is therefore its own real transaction."""
-        outermost = new_transaction or _active_conn.get() is None
+        connection and is therefore its own real transaction. Inside an API
+        call no other write is: the call's transaction is (_request_transaction)."""
+        outermost = new_transaction or (_active_conn.get() is None and self._joinable_scope() is None)
         token = _postcommit_queue.set([]) if outermost else None
         waiters_token = _postcommit_waiters.set(PostcommitWaiters()) if outermost else None
         deferred = _postcommit_queue.get()
@@ -250,9 +429,10 @@ class TransactionsMixin:
                 # _transaction_or_dry_run, never reaches here), so
                 # `committed=False` here always means a genuine failure, and
                 # a job enqueued from inside it must never be dispatched.
-                self._resolve_postcommit_waiters(committed=False)
+                await self._resolve_postcommit_waiters(committed=False)
                 if not dry_run:
-                    await self._flush_postcommit(deferred, committed=False, error=exc)
+                    with self._outside_request():
+                        await self._flush_postcommit(deferred, committed=False, error=exc)
             raise
         else:
             if outermost:
@@ -262,9 +442,10 @@ class TransactionsMixin:
                 # background job's OWN writes, not whether the job gets
                 # dispatched at all) and this durable path must not start
                 # now, silently, only during a real write.
-                self._resolve_postcommit_waiters(committed=True)
+                await self._resolve_postcommit_waiters(committed=True)
                 if not dry_run:
-                    await self._flush_postcommit(deferred, committed=True, error=None)
+                    with self._outside_request():
+                        await self._flush_postcommit(deferred, committed=True, error=None)
         finally:
             if token is not None:
                 _postcommit_queue.reset(token)
@@ -272,7 +453,17 @@ class TransactionsMixin:
                 _postcommit_waiters.reset(waiters_token)
 
     @staticmethod
-    def _resolve_postcommit_waiters(*, committed: bool) -> None:
+    @contextlib.contextmanager
+    def _outside_request():
+        """The hooks that follow an independent write act on data that is already decided, so what they write
+        must not depend on how the API call around them ends."""
+        token = _request_scope.set(None)
+        try:
+            yield
+        finally:
+            _request_scope.reset(token)
+
+    async def _resolve_postcommit_waiters(self, *, committed: bool) -> None:
         """Wakes every enqueue() call made from inside this write (see
         ambient.py's _postcommit_waiters docstring) with the outermost
         write's real fate. A future can already be done here if the task
@@ -289,6 +480,12 @@ class TransactionsMixin:
         for fut in waiters:
             if not fut.done():
                 fut.set_result(committed)
+        for callback in [getattr(fut, "callback", None) for fut in waiters]:
+            if committed and callback is not None:
+                try:
+                    await callback()
+                except Exception as exc:  # noqa: BLE001 - committed already; same rule as after_commit
+                    self.log(f"on_commit callback failed: {type(exc).__name__}: {exc}", level="error")
 
     async def _flush_postcommit(
         self, deferred: list, *, committed: bool, error: BaseException | None
@@ -325,5 +522,9 @@ class TransactionsMixin:
                 yield
                 if dry_run:
                     raise _DryRunRollback()
+                frame, scope = _write_frame.get(), _request_scope.get()
+                if frame is not None and frame.parent is None and (scope is None or scope.waiters is not frame.root):
+                    # The real transaction, about to commit: the jobs its hooks queued go with it.
+                    await self._store_queued_jobs(conn, frame.gates)
         except _DryRunRollback:
             pass

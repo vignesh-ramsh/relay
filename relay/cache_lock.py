@@ -20,6 +20,7 @@ from typing import Any
 
 import arc
 
+from .ambient import _request_scope
 from .shapes import RelayError
 
 # Cap on the in-process cache_get/cache_set fallback (no redix installed) —
@@ -117,7 +118,12 @@ class CacheLockMixin:
         lock (0 = do not wait) and then raises RelayError 409 `lock_timeout`.
 
         Either way, asking for a lock this same task already holds raises
-        RuntimeError at once: it could only ever wait for itself."""
+        RuntimeError at once: it could only ever wait for itself.
+
+        In an API call that has written something, the lock is kept until the
+        call's transaction ends, not just to the end of the `async with`: until
+        then nobody else can see what was written under it, so a "count, then
+        insert" released earlier would let the next caller count too few."""
         return self._guarded_lock(name, timeout)
 
     @contextlib.asynccontextmanager
@@ -130,17 +136,45 @@ class CacheLockMixin:
                 f"wait for itself forever. A save() with match_on also takes a lock like this, so a "
                 f"hook must not save the same match_on values on the same table again."
             )
-        inner = (
-            self._redix.lock(name, timeout=timeout)
-            if self._redix is not None
-            else self._local_lock_cm(name, timeout)
-        )
-        async with inner as token:
+        async with self._lock_for_request(name, timeout) as token:
             reset = _held_locks.set(held | {(name, me)})
             try:
                 yield token
             finally:
                 _held_locks.reset(reset)
+
+    @contextlib.asynccontextmanager
+    async def _lock_for_request(self, name: str, timeout: float):
+        inner = (
+            self._redix.lock(name, timeout=timeout)
+            if self._redix is not None
+            else self._local_lock_cm(name, timeout)
+        )
+        scope = _request_scope.get()
+        if scope is None or scope.closed:
+            async with inner as token:
+                yield token
+            return
+        # Tasks of one call (asyncio.gather) take turns here first: the real lock may already be held by the
+        # call itself, which would otherwise wait for its own end.
+        async with scope.name_locks.setdefault(name, asyncio.Lock()):
+            if name in scope.held_locks:
+                yield None
+                return
+            token = await inner.__aenter__()
+            try:
+                yield token
+            except BaseException as exc:
+                await self._leave_lock(scope, name, inner, exc)
+                raise
+            await self._leave_lock(scope, name, inner, None)
+
+    @staticmethod
+    async def _leave_lock(scope: Any, name: str, inner: Any, exc: BaseException | None) -> None:
+        if scope.conn is not None and not scope.closed:
+            scope.held_locks[name] = inner  # released by _end_request
+        else:
+            await inner.__aexit__(type(exc) if exc else None, exc, exc.__traceback__ if exc else None)
 
     @contextlib.asynccontextmanager
     async def _local_lock_cm(self, name: str, timeout: float):

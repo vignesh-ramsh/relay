@@ -195,6 +195,7 @@ class RelayProvider(
         # so one nothing else references can be garbage-collected mid-flight
         # and silently cancelled. Same fix authn already carries (§3.13).
         self._background_tasks: set[asyncio.Task] = set()
+        self._job_tasks: set[asyncio.Task] = set()  # those of enqueue(): see wait_for_enqueued()
         # Durable-queue identity + poller (background_jobs.py's
         # _dispatch_durable_fallback/_reap_stale_jobs) — `_worker_id` is
         # this PROCESS's claim identity (`_job_log.claimed_by`), distinct

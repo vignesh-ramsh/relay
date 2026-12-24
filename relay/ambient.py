@@ -8,6 +8,7 @@ from relay/__init__.py, including for direct `relay_module._active_conn`
 
 from __future__ import annotations
 
+import asyncio
 from contextvars import ContextVar
 from typing import Any
 
@@ -121,6 +122,76 @@ class PostcommitWaiters(list):
 _postcommit_waiters: ContextVar[PostcommitWaiters | None] = ContextVar(
     "arc_relay_postcommit_waiters", default=None
 )
+
+
+class PostcommitGate(asyncio.Future):
+    """One thing that has to wait for the outermost transaction: resolves to True (committed) or False
+    (rolled back).
+
+    `row` is the `_job_log` row of a queued job. It is inserted by that transaction itself, just before it
+    commits, so the job and the data it is about are saved together or not at all; `stored` is then the
+    row as saved. `callback` is something on_commit() was asked to run."""
+
+    row: dict | None = None
+    stored: dict | None = None
+    callback: Any = None
+
+
+class WriteFrame:
+    """What was queued during ONE write. If that write fails while the transaction around it carries on (its
+    savepoint was rolled back), only what it queued is dropped; otherwise it is handed to the enclosing
+    write, or to the transaction (`root`) when there is none."""
+
+    def __init__(self, root: PostcommitWaiters, parent: "WriteFrame | None") -> None:
+        self.root = root
+        self.parent = parent
+        self.gates: list[PostcommitGate] = []
+        self.closed = False
+
+    def add(self, gate: PostcommitGate) -> None:
+        if not self.closed:
+            self.gates.append(gate)
+        elif self.parent is not None:
+            self.parent.add(gate)
+        else:
+            self.root.append(gate)
+
+    def close(self, *, succeeded: bool) -> None:
+        self.closed = True
+        for gate in self.gates:
+            if succeeded:
+                self.add(gate)
+            elif not gate.done():
+                gate.set_result(False)
+        self.gates = []
+
+
+_write_frame: ContextVar[WriteFrame | None] = ContextVar("arc_relay_write_frame", default=None)
+
+
+class RequestScope:
+    """The transaction of one run of something: an API call, a job, an `arc` command, a routine, a stream's work
+    (RelayProvider._request_transaction). It is opened by the run's first write, joined by everything the run
+    does afterwards, and committed once, when the function returns. "The call" below means any of these.
+
+    One object shared by every task the call starts (asyncio.gather), so `lock` lets them use the single
+    connection one at a time."""
+
+    def __init__(self) -> None:
+        self.conn: Any = None
+        self.connection_cm: Any = None
+        self.transaction: Any = None
+        self.lock = asyncio.Lock()
+        self.closed = False
+        self.deferred: list = []
+        self.waiters = PostcommitWaiters()
+        # arc.relay.lock() names this call keeps until its transaction ends -> the lock to release then.
+        self.held_locks: dict[str, Any] = {}
+        self.name_locks: dict[str, asyncio.Lock] = {}
+
+
+# The run in progress, or None: a GET (a dry run), a hook after the commit, `arc console`, a script of your own.
+_request_scope: ContextVar[RequestScope | None] = ContextVar("arc_relay_request_scope", default=None)
 
 # The on-the-wire label names a CallContext travels under when a job has to
 # cross a PROCESS boundary (see context_labels()/use_context_labels()). The
