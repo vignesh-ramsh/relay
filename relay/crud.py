@@ -244,6 +244,12 @@ class CrudMixin:
             return None
         return {"id": row["id"], **{f: row[f] for f in output or ()}}
 
+    def _match_key(self, table: str, match_on: list[str], row: dict) -> tuple:
+        """The values of `match_on` in `row`, as their columns store them."""
+        columns = self._psqldb.schema(table).columns_by_name
+        refs = self._psqldb.ref_columns()
+        return tuple(query.as_stored(row[f], query._field_sql_type(table, columns[f], refs)) for f in match_on)
+
     async def _resolve_match_on(
         self,
         table: str,
@@ -457,7 +463,7 @@ class CrudMixin:
                 return self._pick(updated, output)
 
             if match_on:
-                filters = {f: data[f] for f in match_on}
+                filters = dict(zip(match_on, self._match_key(table, match_on, data)))
                 if self._match_on_is_constraint_backed(table, match_on):
                     saved = await self._resolve_match_on(
                         table,
@@ -678,6 +684,7 @@ class CrudMixin:
         try:
             self._psqldb.schema(table)
             self._check_match_on("save_many", table, match_on, rows)
+            query.validate_limit(limit)
             self._check_output("save_many", table, output)
             if not rows:
                 return self._batch_result([], output)
@@ -717,7 +724,7 @@ class CrudMixin:
                                 # another way than the stored one (an id given as
                                 # text, a date and time for a DATE column), and
                                 # the row was then inserted a second time.
-                                keys = [tuple(row[f] for f in match_on) for row in pending_match]
+                                keys = [self._match_key(table, match_on, row) for row in pending_match]
                                 distinct_keys = list(dict.fromkeys(keys))
                                 sql, params = query.build_match(
                                     table,

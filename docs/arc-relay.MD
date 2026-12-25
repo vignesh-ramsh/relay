@@ -1510,7 +1510,8 @@ Relay registers three nightly maintenance jobs (with `lineup`):
 
 Deletes run in batches of 5,000, so no long lock is held. Without `lineup`
 the schedules never fire: `arc relay prune-job-log` runs the first by hand
-(or from an external cron). **There is no CLI command for trash or audit
+(or from an external cron), by the same setting unless `--older-than-days`
+is given. **There is no CLI command for trash or audit
 pruning**, so without `lineup` those two never run.
 
 ---

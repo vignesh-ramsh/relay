@@ -95,6 +95,9 @@ async def main(check):
     await arc.relay.save_many("trialline", rows)
     await finds(check)
     await wrong_ones(check)
+    for limit in ("x", "5", 1.5, True, -1, [5]):
+        got = await refused(arc.relay.list("trialline", limit=limit))
+        check(f"refused: limit={limit!r}", got == 400, got)
     await totals(check)
 
 

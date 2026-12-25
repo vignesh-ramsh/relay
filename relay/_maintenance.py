@@ -49,7 +49,7 @@ BATCH_SIZE = 5_000
 _AUDIT_TABLE = re.compile(r"_audit_[A-Za-z0-9_]+")
 
 
-def _retention_days(key: str) -> int:
+def retention_days(key: str) -> int:
     try:
         return int(arc.settings.get(key) or 0)
     except (TypeError, ValueError):
@@ -60,7 +60,7 @@ async def prune_job_log(older_than_days: int | None = None) -> int:
     """Deletes the `_job_log` rows of jobs that finished more than `job_log_retention_days` ago; 0 keeps them all. An
     `older_than_days` given (`arc relay prune-job-log`) is taken literally instead: 0 deletes every finished job."""
     if older_than_days is None:
-        older_than_days = _retention_days(JOB_LOG_RETENTION_KEY)
+        older_than_days = retention_days(JOB_LOG_RETENTION_KEY)
         if older_than_days <= 0:
             return 0
     cutoff = arc.tz.ago(days=older_than_days)
@@ -88,7 +88,7 @@ async def _delete_in_batches(table: str, finished: str, cutoff) -> int:
 
 async def prune_trash() -> int:
     """Deletes `_trash` rows deleted more than `trash_retention_days` ago (restored or not); 0 keeps them all."""
-    days = _retention_days(TRASH_RETENTION_KEY)
+    days = retention_days(TRASH_RETENTION_KEY)
     if days <= 0:
         return 0
     return await _delete_in_batches("_trash", "deleted_at < $1", arc.tz.ago(days=days))
@@ -97,7 +97,7 @@ async def prune_trash() -> int:
 async def prune_audit() -> dict[str, int]:
     """Deletes `_audit_*` rows changed more than `audit_retention_days` ago, in every plugin's audit table; the
     default of 0 keeps them all. Returns how many were deleted per table."""
-    days = _retention_days(AUDIT_RETENTION_KEY)
+    days = retention_days(AUDIT_RETENTION_KEY)
     if days <= 0:
         return {}
     cutoff = arc.tz.ago(days=days)

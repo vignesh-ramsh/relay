@@ -40,6 +40,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
 from typing import Any, Callable
 
 # Another deliberate, minimal dependency Relay takes on pgdb's internals —
@@ -482,6 +483,26 @@ def render_where(
     return " AND ".join(clauses), params
 
 
+_NUMERIC = re.compile(r"NUMERIC\(\d+,\s*(\d+)\)")
+
+
+def as_stored(value: Any, sql_type: str) -> Any:
+    """`value` as a column of `sql_type` keeps it, for finding the row it was saved in: a DECIMAL column rounds what it
+    is given, so 0.1 (as a float 0.1000000000000000055...) is stored as 0.10. Rounded as PostgreSQL does, halves away
+    from zero. Anything that is no number is returned as it is, for the checks and the database to refuse."""
+    numeric = _NUMERIC.match(sql_type)
+    if numeric is None or isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        return value
+    try:
+        number = Decimal(value)
+        if not number.is_finite():
+            return value
+        digits = max(number.adjusted(), 0) + int(numeric[1]) + 2
+        return number.quantize(Decimal(1).scaleb(-int(numeric[1])), rounding=ROUND_HALF_UP, context=Context(prec=digits))
+    except (InvalidOperation, ValueError):
+        return value
+
+
 def build_match(
     table: str,
     schema: TableSchema,
@@ -540,12 +561,16 @@ def render_order_by(table: str, schema: TableSchema, order_by: list[str]) -> str
     return ", ".join(parts)
 
 
-def _validate_limit_offset(limit: int | None, offset: int) -> None:
+def validate_limit(limit: int | None) -> None:
     if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit < 0):
         raise QueryError(
             f"limit must be a non-negative integer or None (fetch all), got {limit!r}.",
             public="Invalid 'limit'.",
         )
+
+
+def _validate_limit_offset(limit: int | None, offset: int) -> None:
+    validate_limit(limit)
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise QueryError(f"offset must be a non-negative integer, got {offset!r}.", public="Invalid 'offset'.")
 

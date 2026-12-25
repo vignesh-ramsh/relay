@@ -119,6 +119,7 @@ class ReadsMixin:
         lookups, which are a different, already-bounded concern."""
         if limit is _UNSET_LIMIT:
             return self._list_default_limit
+        query.validate_limit(limit)
         if limit is not None and limit > self._list_max_limit:
             raise query.QueryError(
                 f"limit {limit} exceeds the maximum of {self._list_max_limit} allowed "

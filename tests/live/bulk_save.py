@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import arc
 from arc.testing import run_checks
-from relay.query import QueryError
+from relay.query import QueryError, as_stored
 
 MORNING = dt.datetime(2026, 5, 4, 10, 30, tzinfo=dt.UTC)
 
@@ -50,6 +50,8 @@ async def values_written_another_way(check):
         ("a time", "starts", MORNING.time(), MORNING),
         ("a decimal", "price", Decimal("0.10"), Decimal("0.1")),
         ("a decimal as text", "price", Decimal("5"), "5.0"),
+        ("a decimal as a float", "price", Decimal("0.10"), 0.1),
+        ("a decimal with more digits than are stored", "price", Decimal("0.126"), "0.126"),
         ("a number", "weight", 0.5, Decimal("0.5")),
     ):
         await fresh({field: stored, "item": "old"}, {"item": "other"})
@@ -151,8 +153,30 @@ async def what_hooks_are_told(check):
     check("an id that is not there: nothing saved, no old row", result["count"] == 0 and seen[0] == ("before_save", None, None), (result, seen))
 
 
+async def decimals(check):
+    values = [0.1, 1.005, 2.675, 0.125, -0.125, 0.005, -0.005, 1e7 + 0.005, 0, 7, "2.345", "-2.345", Decimal("99999999.994"), 1e-9, Decimal("1E+7")]
+    stored = [await arc.pgdb.fetch_val("SELECT $1::numeric::numeric(10,2)", value) for value in values]
+    got = [as_stored(value, "NUMERIC(10,2)") for value in values]
+    check("decimals are rounded as PostgreSQL rounds them", got == stored, [x for x in zip(values, got, stored) if x[1] != x[2]])
+    for value in (None, "abc", float("inf"), True):
+        check(f"{value!r} is left for the checks to refuse", as_stored(value, "NUMERIC(10,2)") is value)
+
+    for given in (0.1, "0.1", Decimal("0.1"), 0.104):
+        await fresh({"price": Decimal("0.10"), "item": "old"})
+        await arc.relay.save("trialline", {"price": given, "item": "new"}, match_on=["price"])
+        check(f"save() finds the stored 0.10 by {given!r}", await items() == ["new"], await lines())
+    await fresh()
+    for item in ("first", "second"):
+        await arc.relay.save("trialline", {"price": 1.005, "item": item}, match_on=["price"])
+    check("saving the same float twice makes one row", await items() == ["second"], await lines())
+
+    got = await refused(arc.relay.save_many("trialline", [{"price": 1}], match_on=["price"], limit="1"))
+    check("save_many: a limit that is no number is refused", got is not None and await items() == ["second"], got)
+
+
 async def main(check):
     await values_written_another_way(check)
+    await decimals(check)
     await matching(check)
     await what_hooks_are_told(check)
 

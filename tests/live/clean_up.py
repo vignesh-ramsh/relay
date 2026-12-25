@@ -67,6 +67,14 @@ async def job_history(check):
     got = await left_after(command)
     check("arc relay prune-job-log --older-than-days 20", got == ({"1", "None"}, 0), got)
 
+    async def by_the_setting():
+        return await run_arc("relay", "prune-job-log", "--yes")
+
+    for value, left in ((10, {"1", "None"}), (0, everything)):
+        arc.settings.set("job_log_retention_days", value)
+        got = await left_after(by_the_setting)
+        check(f"arc relay prune-job-log, setting {value}: {len(left)} of 4 left", (got[0], got[1][0]) == (left, 0), got)
+
 
 async def change_history(check):
     async def rows():

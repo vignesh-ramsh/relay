@@ -20,7 +20,7 @@ import arc
 import typer
 from rich.console import Console
 
-from relay._maintenance import DEFAULT_RETENTION_DAYS, prune_job_log
+from relay._maintenance import JOB_LOG_RETENTION_KEY, prune_job_log, retention_days
 
 app = typer.Typer(help="Commands for the relay provider.")
 console = Console()
@@ -30,14 +30,23 @@ err_console = Console(stderr=True, style="bold red")
 @app.command(name="prune-job-log")
 def prune_job_log_cmd(
     older_than_days: int = typer.Option(
-        DEFAULT_RETENTION_DAYS,
+        None,
         "--older-than-days",
-        help="Delete _job_log rows finished before this many days ago.",
+        min=0,
+        help="Delete _job_log rows finished before this many days ago. Defaults to the job_log_retention_days setting.",
     ),
     yes: bool = typer.Option(False, "--yes", help="Skip the confirmation prompt."),
 ) -> None:
     """Permanently deletes old _job_log rows (a hard delete — it's a
     "system": true table, §3.9, no soft-delete/trash for it at all)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", arc.ArcAdvisory)
+        arc.boot()
+    if older_than_days is None:
+        older_than_days = retention_days(JOB_LOG_RETENTION_KEY)
+        if older_than_days <= 0:
+            console.print(f"Nothing deleted: {JOB_LOG_RETENTION_KEY} is set to keep everything.")
+            return
     if not yes:
         typer.confirm(
             f"Permanently delete every _job_log row finished more than {older_than_days} day(s) ago?",
@@ -45,9 +54,6 @@ def prune_job_log_cmd(
         )
 
     async def _run() -> int:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", arc.ArcAdvisory)
-            arc.boot()
         await arc.pgdb.open()
         try:
             return await prune_job_log(older_than_days)
