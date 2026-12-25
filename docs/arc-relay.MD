@@ -1726,7 +1726,7 @@ list of messages is in [relay-error-catalog.md](relay-error-catalog.md).
 | `relay_list_default_limit`    | 20      | Row cap for `list()` when you don't pass `limit` |
 | `relay_list_max_limit`        | 1000    | Hard ceiling on any explicit `limit` you DO pass |
 | `relay_lock_timeout_seconds`  | 5.0     | How long `save(lock=True)` waits for a row another write holds before failing with a 409 `busy` (0 = never wait; a call's own `lock_timeout` overrides it). Also the most any `new_transaction=True` write started inside another write waits for a row lock |
-| `job_log_retention_days`      | 60      | How long `_job_log` rows are kept before pruning |
+| `job_log_retention_days`      | 60      | How long `_job_log` rows are kept before pruning (0 = forever) — §8.5 |
 | `relay_job_timeout_seconds`   | 1800    | The longest one job that relay runs itself (no `lineup`) may run; it is then cancelled and recorded as failed, so a stuck job can't hold a database connection forever. 0 = no limit. A task's own `timeout=` overrides it; with `lineup`, `lineup_job_timeout_seconds` applies instead (§8.2) |
 | `trash_retention_days`        | 90      | How long `_trash` snapshots of deleted rows are kept (0 = forever) — §8.5 |
 | `audit_retention_days`        | 0       | How long `_audit_*` change history is kept (0 = forever) — §8.5 |

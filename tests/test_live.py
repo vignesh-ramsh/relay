@@ -13,6 +13,11 @@ def project(tmp_path_factory):
         yield project
 
 
-@pytest.mark.parametrize("script", ["api_calls", "clean_up", "commands", "streams"])
+@pytest.mark.parametrize("script", ["api_calls", "bulk_save", "clean_up", "commands", "filters", "hooks_and_cache", "streams"])
 def test_live(project, script):
     project.run(Path(__file__).parent / "live" / f"{script}.py")
+
+
+def test_jobs_without_a_queue_worker(tmp_path):
+    with live_project(tmp_path, Path(__file__).parents[2], ("pgdb", "relay")) as project:
+        project.run(Path(__file__).parent / "live" / "jobs_without_worker.py")

@@ -19,9 +19,8 @@ run for every row BEFORE the batched SQL statement(s) execute, so any
 row's hook can still abort the entire batch by raising; after_save/
 after_commit/on_rollback then run per row using the real per-row result.
 
-create_many()/update_many() are now private (_insert_many/_update_many) —
-save_many() below is the one public entry point. get_many() is gone
-entirely: it was a special case of list(table, filters={"id": {"in": ids}}),
+create_many()/update_many() are gone: save_many() below is the one public
+entry point. get_many() is gone entirely: it was a special case of list(table, filters={"id": {"in": ids}}),
 not a distinct capability.
 
 Split out of relay/__init__.py for maintainability — CrudMixin is one of
@@ -64,6 +63,12 @@ def _resolve_skip_events(skip_hooks: bool, **flags: bool) -> frozenset[str]:
     if skip_hooks:
         return PRECOMMIT_EVENTS | POSTCOMMIT_EVENTS
     return frozenset(event for event, skip in flags.items() if skip)
+
+
+def _as_uuid(id: UUID | str) -> UUID:
+    """An id as the database returns it: callers may give one as text, in any spelling PostgreSQL's driver takes.
+    Only for ids a query has already accepted (anything else would raise ValueError here)."""
+    return id if isinstance(id, UUID) else UUID(id)
 
 
 class CrudMixin:
@@ -570,105 +575,6 @@ class CrudMixin:
         finally:
             _skip_hook_events.reset(token)
 
-    async def _insert_many(
-        self, table: str, rows: list[dict], *, by: str | None = None, new_transaction: bool = False
-    ) -> list[dict]:
-        self._psqldb.schema(table)
-        if not rows:
-            return []
-        ctxs = [HookContext(table=table, old=None, payload=dict(r)) for r in rows]
-        for ctx in ctxs:
-            ctx.doc = _precommit_doc(None, ctx.payload, is_new=True)
-        dry_run = _dry_run.get()
-        async with self._postcommit_scope(
-            new_transaction=new_transaction, dry_run=dry_run
-        ) as deferred:
-            async with self._write_transaction(new_transaction=new_transaction) as conn:
-                try:
-                    async with self._transaction_or_dry_run(conn, dry_run):
-                        for ctx in ctxs:
-                            ctx.conn = conn
-                            await self._run_hooks(table, "validate", ctx)
-                            await self._run_hooks(table, "before_save", ctx)
-                        results = await self._psqldb.insert_many(
-                            table, [ctx.payload for ctx in ctxs], created_by=by, conn=conn
-                        )
-                        for ctx, row in zip(ctxs, results):
-                            ctx.new = row  # pgdb.insert_many() already returns plain dicts
-                            ctx.doc = _postwrite_doc(ctx.new, None, is_new=True)
-                        for ctx in ctxs:
-                            await self._run_hooks(table, "after_save", ctx)
-                except Exception as exc:
-                    for ctx in ctxs:
-                        ctx.conn = None
-                        ctx.error = exc
-                        deferred.append((table, ctx, False))
-                    raise
-                for ctx in ctxs:
-                    ctx.conn = None
-            for ctx in ctxs:
-                deferred.append((table, ctx, True))
-        return [ctx.new for ctx in ctxs]
-
-    async def _update_many(
-        self,
-        table: str,
-        updates: list[dict],
-        *,
-        by: str | None = None,
-        new_transaction: bool = False,
-    ) -> list[dict]:
-        """`updates` is `[{"id": ..., "data": {...}}, ...]`."""
-        self._psqldb.schema(table)
-        if not updates:
-            return []
-        need_old = self._has_hooks(table, PRECOMMIT_EVENTS | POSTCOMMIT_EVENTS)
-        ctxs = [HookContext(table=table, payload=dict(u["data"])) for u in updates]
-        ids = [u["id"] for u in updates]
-        dry_run = _dry_run.get()
-        async with self._postcommit_scope(
-            new_transaction=new_transaction, dry_run=dry_run
-        ) as deferred:
-            async with self._write_transaction(new_transaction=new_transaction) as conn:
-                try:
-                    async with self._transaction_or_dry_run(conn, dry_run):
-                        if need_old:
-                            old_rows = await self._psqldb.get_many(table, ids, conn=conn)
-                            # pgdb.get_many() already returns plain dicts
-                            old_by_id = {r["id"]: r for r in old_rows}
-                            for ctx, row_id in zip(ctxs, ids):
-                                ctx.old = old_by_id.get(row_id)
-                        for ctx in ctxs:
-                            ctx.doc = _precommit_doc(ctx.old, ctx.payload, is_new=False)
-                        for ctx in ctxs:
-                            ctx.conn = conn
-                            await self._run_hooks(table, "validate", ctx)
-                            await self._run_hooks(table, "before_save", ctx)
-                        results = await self._psqldb.update_many(
-                            table,
-                            [{"id": row_id, "data": ctx.payload} for row_id, ctx in zip(ids, ctxs)],
-                            updated_by=by,
-                            conn=conn,
-                        )
-                        # pgdb.update_many() already returns plain dicts
-                        results_by_id = {r["id"]: r for r in results}
-                        for ctx, row_id in zip(ctxs, ids):
-                            ctx.new = results_by_id.get(row_id)
-                            ctx.doc = _postwrite_doc(ctx.new, ctx.doc.old, is_new=False)
-                        for ctx in ctxs:
-                            await self._run_hooks(table, "after_save", ctx)
-                except Exception as exc:
-                    for ctx in ctxs:
-                        ctx.conn = None
-                        ctx.error = exc
-                        deferred.append((table, ctx, False))
-                    raise
-                for ctx in ctxs:
-                    ctx.conn = None
-            for ctx in ctxs:
-                deferred.append((table, ctx, True))
-        return [ctx.new for ctx in ctxs]
-
     def _batch_result(self, rows: list[dict | None], output: list[str] | None) -> dict:
         saved = [self._pick(r, output) for r in rows if r is not None]
         result: dict = {"count": len(saved), "message": f"{len(saved)} rows gets saved"}
@@ -804,87 +710,40 @@ class CrudMixin:
                                     )
 
                             if pending_match:
-                                # Resolves every match_on-based row's lookup
-                                # in as few round trips as possible instead
-                                # of one _select() per ROW — the exact N+1
-                                # pattern that made a 100-row save_many()
-                                # ~24x slower than an equivalent insert-only
-                                # batch, and ~1s for 500 rows, benchmarked
-                                # against a 20k-row table. Distinct VALUE
-                                # combos first (a real bulk batch commonly
-                                # repeats the same combo across many rows,
-                                # e.g. the same `status`), so even the
-                                # per-combo fallback below is already fewer
-                                # queries than one per row whenever they do.
-                                distinct_filters: dict[tuple, dict] = {}
-                                for row in pending_match:
-                                    key = tuple(row[f] for f in match_on)
-                                    distinct_filters.setdefault(key, {f: row[f] for f in match_on})
-                                read_fields = list(dict.fromkeys([*match_on, "id"]))
-                                matches_by_key: dict[tuple, list[dict]] = {}
+                                # One query for the whole batch, each distinct
+                                # combination of values looked up once. PostgreSQL
+                                # says which rows belong to which combination:
+                                # comparing in Python misses a value written
+                                # another way than the stored one (an id given as
+                                # text, a date and time for a DATE column), and
+                                # the row was then inserted a second time.
+                                keys = [tuple(row[f] for f in match_on) for row in pending_match]
+                                distinct_keys = list(dict.fromkeys(keys))
+                                sql, params = query.build_match(
+                                    table,
+                                    self._psqldb.schema(table),
+                                    match_on,
+                                    distinct_keys,
+                                    # one more than allowed is enough to refuse the batch
+                                    limit=None if limit is None else limit + 1,
+                                    ref_columns=self._psqldb.ref_columns(),
+                                )
+                                ids_by_key: dict[tuple, list[UUID]] = {}
+                                for found in await conn.fetch(sql, *params):
+                                    ids_by_key.setdefault(distinct_keys[found["n"] - 1], []).append(found["id"])
 
-                                if limit is None:
-                                    # No per-row cap to enforce -> every
-                                    # distinct combo can be OR'd together
-                                    # (query.py's own any_of) and resolved
-                                    # query.MAX_ANY_OF_BRANCHES combos at a
-                                    # time, unbounded — matches the existing
-                                    # "no limit given -> no implicit cap"
-                                    # contract exactly, just batched.
-                                    items = list(distinct_filters.items())
-                                    for i in range(0, len(items), query.MAX_ANY_OF_BRANCHES):
-                                        group = items[i : i + query.MAX_ANY_OF_BRANCHES]
-                                        found = await self._select(
-                                            table,
-                                            filters={query.ANY_OF_KEY: [f for _key, f in group]},
-                                            fields=read_fields,
-                                            order_by=None,
-                                            limit=None,
-                                            offset=0,
-                                            distinct=False,
-                                        )
-                                        for r in found:
-                                            matches_by_key.setdefault(
-                                                tuple(r[f] for f in match_on), []
-                                            ).append(r)
-                                else:
-                                    # A real per-row bound WAS requested. A
-                                    # single SQL LIMIT can't be split fairly
-                                    # across several OR'd combos in one
-                                    # query — it caps the COMBINED result
-                                    # set, silently starving whichever
-                                    # combo's rows Postgres happens to
-                                    # return last, not each combo's own
-                                    # count — so this stays one query per
-                                    # DISTINCT combo (not per row) instead:
-                                    # correct, and still a real win over the
-                                    # old per-row loop whenever combos repeat.
-                                    cap = limit + 1
-                                    for key, filters in distinct_filters.items():
-                                        matches_by_key[key] = await self._select(
-                                            table,
-                                            filters=filters,
-                                            fields=read_fields,
-                                            order_by=None,
-                                            limit=cap,
-                                            offset=0,
-                                            distinct=False,
-                                        )
-
-                                for row in pending_match:
-                                    key = tuple(row[f] for f in match_on)
-                                    filters = {f: row[f] for f in match_on}
-                                    matches = matches_by_key.get(key, [])
-                                    if limit is not None and len(matches) > limit:
+                                for key, row in zip(keys, pending_match):
+                                    matched = ids_by_key.get(key, [])
+                                    if limit is not None and len(matched) > limit:
                                         raise query.QueryError(
-                                            f"save_many(): match_on {filters} matched more than "
+                                            f"save_many(): match_on {dict(zip(match_on, key))} matched more than "
                                             f"limit={limit} row(s) on '{table}'.",
                                             public="More than one record matches. Nothing was changed.", status=409, code="ambiguous",
                                         )
-                                    if matches:
+                                    if matched:
                                         data = {k: v for k, v in row.items() if k not in match_on}
-                                        for m in matches:
-                                            resolved.append(("update", m["id"], data))
+                                        for matched_id in matched:
+                                            resolved.append(("update", matched_id, data))
                                     else:
                                         resolved.append(
                                             (
@@ -944,7 +803,7 @@ class CrudMixin:
                                 # pgdb.get_many() already returns plain dicts
                                 old_by_id = {r["id"]: r for r in old_rows}
                                 for ctx, (rid, _data) in zip(update_ctxs, update_targets):
-                                    ctx.old = old_by_id.get(rid)
+                                    ctx.old = old_by_id.get(_as_uuid(rid))
                             for ctx in update_ctxs:
                                 ctx.doc = _precommit_doc(ctx.old, ctx.payload, is_new=False)
 
@@ -976,9 +835,9 @@ class CrudMixin:
                                     conn=conn,
                                 )
                                 # pgdb.update_many() already returns plain dicts
-                                results_by_id = {str(r["id"]).lower(): r for r in results}
+                                results_by_id = {r["id"]: r for r in results}
                                 for (rid, _d), c in zip(update_targets, update_ctxs):
-                                    c.new = results_by_id.get(str(rid).lower())
+                                    c.new = results_by_id.get(_as_uuid(rid))
                                     c.doc = _postwrite_doc(c.new, c.doc.old, is_new=False)
 
                             for ctx in all_ctxs:
@@ -1052,7 +911,7 @@ class CrudMixin:
                                 # pgdb.get_many() already returns plain dicts
                                 old_by_id = {r["id"]: r for r in old_rows}
                                 for ctx, row_id in zip(ctxs, ids):
-                                    ctx.old = old_by_id.get(row_id)
+                                    ctx.old = old_by_id.get(_as_uuid(row_id))
                             for ctx in ctxs:
                                 ctx.doc = _delete_doc(ctx.old)
                             for ctx in ctxs:

@@ -482,6 +482,34 @@ def render_where(
     return " AND ".join(clauses), params
 
 
+def build_match(
+    table: str,
+    schema: TableSchema,
+    match_on: list[str],
+    keys: list[tuple],
+    *,
+    limit: int | None,
+    ref_columns: RefColumns,
+) -> tuple[str, list[Any]]:
+    """The rows that have one of `keys` (values in the order of `match_on`) in those columns, for save_many(): rows of
+    (n, id), n being the key's place in `keys` from 1. At most `limit` rows per key. A None matches nothing, as in save().
+
+    One array per column, so the statement is the same however many keys there are. The arrays have the column's type
+    without its length or precision: a cast to VARCHAR(5) would cut a longer value off and match what is left of it."""
+    columns = schema.columns_by_name
+    arrays = ", ".join(
+        f"${i}::{_field_sql_type(table, columns[name], ref_columns).split('(')[0]}[]" for i, name in enumerate(match_on, 1)
+    )
+    names = ", ".join(f"k{i}" for i in range(len(match_on)))
+    matches = " AND ".join(f'"{table}"."{name}" = keys.k{i}' for i, name in enumerate(match_on))
+    capped = "" if limit is None else f" LIMIT {int(limit)}"
+    sql = (
+        f"SELECT keys.n, found.id FROM unnest({arrays}) WITH ORDINALITY AS keys({names}, n) "
+        f'CROSS JOIN LATERAL (SELECT id FROM "{table}" WHERE {matches}{capped}) AS found'
+    )
+    return sql, [list(values) for values in zip(*keys)]
+
+
 def render_order_by(table: str, schema: TableSchema, order_by: list[str]) -> str:
     """Same table-qualification reasoning as render_where's own docstring
     — order_by only ever names a plain column on the base table, but once

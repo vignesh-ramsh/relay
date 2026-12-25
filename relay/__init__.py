@@ -342,9 +342,8 @@ class RelayProvider(
 
     # CRUD — single-row and batch writes (_insert, _update,
     # _match_on_is_constraint_backed, _resolve_match_on, save, delete,
-    # _insert_many, _update_many, save_many, delete_many) now live in
-    # relay/crud.py's CrudMixin — RelayProvider inherits from it, see the
-    # class declaration below.
+    # save_many, delete_many) now live in relay/crud.py's CrudMixin —
+    # RelayProvider inherits from it, see the class declaration below.
 
     # all_columns/_resolve_and_cap_list_limit and the full Query Engine
     # (get, list, _select, _shape_row, _resolve_fields, count,
@@ -440,11 +439,11 @@ def register(kernel: Any) -> None:
     # — declared here so it's discoverable via arc.settings.list_all() and
     # admin's Settings page (§3.5: declare once, by the owning plugin).
     kernel.settings.declare(
-        "job_log_retention_days",
+        _maintenance.JOB_LOG_RETENTION_KEY,
         type=int,
         default=_JOB_LOG_RETENTION_DEFAULT_DAYS,
         doc="How many days ARC keeps the history of finished background jobs before deleting it. If not set, 60 "
-        "days.",
+        "days. 0 keeps it all.",
     )
 
     kernel.settings.declare(
