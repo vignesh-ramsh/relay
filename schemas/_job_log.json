@@ -7,7 +7,7 @@
     {"id": "AA03", "name": "executor", "type": "SELECT", "required": true, "options": ["relay", "lineup"]},
     {"id": "AA04", "name": "job_type", "type": "SELECT", "required": true, "options": ["Scheduler", "Task"]},
     {"id": "AA05", "name": "queued_by", "type": "STRING", "length": 100},
-    {"id": "AA06", "name": "status", "type": "SELECT", "required": true, "options": ["Queued", "Running", "success", "failed"]},
+    {"id": "AA06", "name": "status", "type": "SELECT", "required": true, "options": ["Queued", "Running", "success", "failed", "cancelled"]},
     {"id": "AA07", "name": "error", "type": "TEXT"},
     {"id": "AA08", "name": "started_at", "type": "DATETIME"},
     {"id": "AA09", "name": "finished_at", "type": "DATETIME"},

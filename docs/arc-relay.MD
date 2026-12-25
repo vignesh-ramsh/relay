@@ -1487,7 +1487,7 @@ functions register by being imported.
 
 Every job run through `enqueue()`'s in-process fallback (and everything
 `lineup` itself runs) is recorded in the `_job_log` table: task name,
-queue, status (success/failed), timings, and — thanks to the call-context
+queue, status (success/failed, or cancelled when a shutdown cut it off), timings, and — thanks to the call-context
 carrying over — which request and which user triggered it. This is a
 system table (hard-deleted, never soft-deleted) with its own retention
 job; see §8.5. A durable row also carries `payload` (what's needed to

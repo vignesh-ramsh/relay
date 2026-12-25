@@ -141,6 +141,17 @@ async def claims(check):
     check("a job cut off by a shutdown: nothing saved, recorded as cancelled", got == ([], {"slow": "cancelled"}), got)
 
 
+    async def endless():
+        await asyncio.sleep(60)
+
+    task = arc.relay.enqueue(endless)
+    await asyncio.sleep(0.1)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    rows = await arc.pgdb.fetch("SELECT status, finished_at FROM _job_log WHERE task_name LIKE '%endless'")
+    check("the same for a function no other process can find", [row["status"] for row in rows] == ["cancelled"], rows)
+
+
 async def main(check):
     await queued(check)
     await picked_up(check)
