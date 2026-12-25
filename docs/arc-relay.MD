@@ -1335,7 +1335,11 @@ same call:**
   being unreachable at the moment of the hand-off, and a worker dying
   mid-job: lineup's own poller re-runs a stale "Queued" row straight from
   Postgres. (A job fired by a `cron` schedule never passes through
-  `enqueue()`, so it has no "Queued" row — only a row recording its run.)
+  `enqueue()`, so it has no "Queued" row: its row is added as "Running" when
+  it starts. If its worker dies, the row becomes "failed" about a minute
+  later and the job is not run again before its next scheduled time. To run
+  it earlier: `arc perform <plugin>.<function>`, or "Run now" on the admin's
+  Jobs page.)
 - **No `lineup`, but `fn` is "durable-eligible":** ALSO durable, via a
   Postgres outbox pattern — no Redis needed. `fn` qualifies if it's a
   genuine, resolvable, module-level function (not a lambda or closure —

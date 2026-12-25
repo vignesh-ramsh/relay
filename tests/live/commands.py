@@ -3,6 +3,7 @@
 import asyncio
 import json
 
+import arc
 from arc.testing import job_statuses, orders, run_arc, run_checks
 
 
@@ -19,6 +20,12 @@ async def main(check):
         check(f"{name}: rows {rows}", got == rows and done[name][0] in codes, (got, done[name]))
     got = await orders("Cqueues_a_job"), list(await job_statuses("Cqueues_a_job"))
     check("a job it queues is recorded with its data", got == (["a"], ["child"]), (got, done["queues_a_job"]))
+
+    for target in ("trial.nightly", "trial.tasks.nightly:nightly"):
+        code, out = await run_arc("perform", target, "--kwargs", '{"seconds": 0}')
+        check(f"a scheduled job runs: {target}", code == 0, out)
+    notes = await arc.pgdb.fetch_val("SELECT count(*) FROM trialnote WHERE title LIKE 'nightly %'")
+    check("and what it writes is saved", notes == 2, notes)
 
 
 run_checks(main)
