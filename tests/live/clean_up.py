@@ -80,7 +80,7 @@ async def change_history(check):
     async def rows():
         return await arc.pgdb.fetch_val("SELECT count(*) FROM _audit_authn")
 
-    users = [{"email": f"a{i}@example.com", "password_hash": "x", "status": "Active", "has_roles": []} for i in range(26)]
+    users = [{"username": f"a{i}", "email": f"a{i}@example.com", "password_hash": "x", "status": "Active", "has_roles": []} for i in range(26)]
     saved = await arc.relay.save_many("_users", users, output=[])
     await arc.relay.save_many("_users", [{"id": row["id"], "status": "Inactive"} for row in saved["rows"]])
     await arc.pgdb.execute("UPDATE _audit_authn SET changed_at = now() - interval '40 days' WHERE id <> (SELECT id FROM _audit_authn LIMIT 1)")

@@ -1521,7 +1521,7 @@ pruning**, so without `lineup` those two never run.
 ### 9.1 `arc.relay.context()`
 
 **What it does:** Returns a `CallContext` (`request_id`, `user` — the
-caller's email — `roles`) describing the CURRENT request, readable from
+caller's username — `roles`) describing the CURRENT request, readable from
 anywhere downstream: a hook, a nested save, a background job the request
 enqueued.
 
@@ -1530,7 +1530,7 @@ current call, without threading an explicit parameter through everything.
 
 ```python
 async def some_hook(ctx):
-    who = arc.relay.context().user   # the email of whoever triggered this write
+    who = arc.relay.context().user   # the username of whoever triggered this write
 ```
 
 Outside of any request (a CLI run, a test, a scheduled task with no
@@ -1556,7 +1556,7 @@ else. The first of these that applies:
 
 | Situation                                              | Recorded as                         |
 |--------------------------------------------------------|-------------------------------------|
-| A web request by a signed-in user                      | their e-mail                        |
+| A web request by a signed-in user                      | their username                      |
 | A background job                                       | whoever queued it (as below), carried to the worker — also when the job is re-run after a crash |
 | A job fired by a `cron` schedule                       | `cron:<task>`                       |
 | A job that arrived with nobody named                   | `job:<task>`                        |
@@ -1564,7 +1564,7 @@ else. The first of these that applies:
 | Any `arc ...` command: a plugin's CLI, routines, `arc pgdb migrate` | `cli:<os user>@<host>`, e.g. `cli:vignesh@build-01` |
 | Nothing known (a bare script, a test)                  | `None`                              |
 
-`context().user` is only ever the signed-in user's e-mail (or `None`) — the
+`context().user` is only ever the signed-in user's username (or `None`) — the
 CLI, cron and guest names never appear there, so nothing mistakes them for
 a signed-in identity.
 

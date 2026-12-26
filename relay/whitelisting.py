@@ -821,7 +821,8 @@ class WhitelistingMixin:
             # Built from server-resolved values only, never from kwargs.
             call_ctx = CallContext(
                 request_id=request_id,
-                user=getattr(identity, "email", None),
+                # The email only for an account that has no username yet: `user` empty would mean "not signed in".
+                user=getattr(identity, "username", None) or getattr(identity, "email", None),
                 roles=tuple(sorted(caller_roles)),
             )
             # Span covers exactly this HTTP-triggered invocation of wf.fn —

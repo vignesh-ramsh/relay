@@ -225,7 +225,7 @@ class RelayProvider(
     def actor(self) -> str | None:
         """Who to record as created_by / updated_by for a write made right now. save()/delete() and their
         bulk forms always use this; there is no way to pass a different one. Code that writes those
-        columns with raw SQL should use it too. In order: the signed-in user's e-mail; the context's own
+        columns with raw SQL should use it too. In order: the signed-in user's username; the context's own
         actor (`cron:<task>`, `job:<task>`, or the CLI user a job was queued by); `guest` for a web
         request with nobody signed in; whoever this process runs for (`cli:<os user>@<host>` under the
         `arc` CLI). None only when nothing at all is known (a bare script or a test)."""

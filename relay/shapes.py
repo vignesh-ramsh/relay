@@ -379,8 +379,9 @@ class CallContext:
     """
 
     request_id: str | None = None
-    user: str | None = None  # the acting user's EMAIL — same value pgdb's
-    # created_by/updated_by audit columns store (never a UUID)
+    user: str | None = None  # the acting user's USERNAME — same value pgdb's
+    # created_by/updated_by audit columns store (never a UUID). Their email
+    # only for an account that has no username yet.
     roles: tuple[str, ...] = ()
     # Who to record when there is no signed-in `user`: `cli:<os user>@<host>` for a command run from a
     # terminal, `cron:<task>` for a scheduled job. Only ever decides created_by / updated_by; it never
