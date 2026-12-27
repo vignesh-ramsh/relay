@@ -86,7 +86,7 @@ async def queued(check):
 
 
 async def picked_up(check):
-    dead = await left_behind("R1", triggered_by="someone@example.com")
+    dead = await left_behind("R1", triggered_by="someone")
     never_started = await left_behind("R2", status="Queued", lease_expires_at=None, claim_token=None)
     alive = await left_behind("R3", lease=1)
     lineups = await left_behind("R4", executor="lineup")
@@ -101,7 +101,7 @@ async def picked_up(check):
     check("and only those wrote anything", got == [["a", "b"], ["a", "b"], [], [], [], []], got)
     check("a stored job that names code outside the plugins is refused", "PermissionError" in (rows["outside"]["error"] or ""), rows["outside"])
     by = await arc.pgdb.fetch_val("SELECT created_by FROM trialorder WHERE number = 'R1-a'")
-    check("it runs as whoever queued it", by == "someone@example.com", by)
+    check("it runs as whoever queued it", by == "someone", by)
 
     allowed = {path: arc.relay._dispatch_module_allowed(path) for path in ("trial.jobs", "relay", "_arc_relay_tasks_trial_x", "os", "trialx.jobs", "", None)}
     wanted = {"trial.jobs": True, "relay": True, "_arc_relay_tasks_trial_x": True, "os": False, "trialx.jobs": False, "": False, None: False}

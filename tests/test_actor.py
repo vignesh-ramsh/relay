@@ -1,6 +1,6 @@
 """Who a write is recorded as (created_by / updated_by / deleted_by) is decided by relay, never by the caller.
 
-arc.relay.actor(): the signed-in user's e-mail; else the context's own actor (a CLI user a job was queued by,
+arc.relay.actor(): the signed-in user's username; else the context's own actor (a CLI user a job was queued by,
 `cron:<task>`, `job:<task>`); else `guest` for a web request with nobody signed in; else the process's own
 actor (`cli:<os user>@<host>` under the `arc` CLI)."""
 
@@ -89,7 +89,7 @@ def test_the_order_of_who_counts():
     assert asyncio.run(actor()) == "cli:vignesh@build-01"  # the arc CLI
     assert _in_context(request_id="r1")(actor()) == "guest"  # a web request, nobody signed in
     assert _in_context(actor="cron:hr.nightly")(actor()) == "cron:hr.nightly"
-    assert _in_context(request_id="r1", user="ada@x.io", actor="cron:x")(actor()) == "ada@x.io"
+    assert _in_context(request_id="r1", user="ada", actor="cron:x")(actor()) == "ada"
 
 
 def test_every_write_records_the_actor_and_by_is_gone():
@@ -101,8 +101,8 @@ def test_every_write_records_the_actor_and_by_is_gone():
         await relay.save("t", {"id": "00000000-0000-0000-0000-000000000001", "title": "b"})
         await relay.delete("t", "00000000-0000-0000-0000-000000000001")
 
-    _in_context(request_id="r1", user="ada@x.io")(writes())
-    assert pgdb.calls == [("insert", "ada@x.io"), ("update", "ada@x.io"), ("delete", "ada@x.io")]
+    _in_context(request_id="r1", user="ada")(writes())
+    assert pgdb.calls == [("insert", "ada"), ("update", "ada"), ("delete", "ada")]
 
     pgdb.calls.clear()
     set_process_actor("cli:vignesh@build-01")
@@ -110,10 +110,10 @@ def test_every_write_records_the_actor_and_by_is_gone():
     assert {who for _, who in pgdb.calls} == {"cli:vignesh@build-01"}
 
     for call in (
-        lambda: relay.save("t", {"title": "a"}, by="someone@else.io"),
-        lambda: relay.delete("t", "x", by="someone@else.io"),
-        lambda: relay.save_many("t", [], by="someone@else.io"),
-        lambda: relay.delete_many("t", [], by="someone@else.io"),
+        lambda: relay.save("t", {"title": "a"}, by="someone"),
+        lambda: relay.delete("t", "x", by="someone"),
+        lambda: relay.save_many("t", [], by="someone"),
+        lambda: relay.delete_many("t", [], by="someone"),
     ):
         with pytest.raises(TypeError, match="by"):
             asyncio.run(call())
@@ -129,8 +129,8 @@ def test_a_job_carries_who_queued_it_across_processes():
     sent = asyncio.run(labels())
     assert sent["arc_ctx_actor"] == "cli:vignesh@build-01" and "arc_ctx_user" not in sent
 
-    signed_in = _in_context(request_id="r1", user="ada@x.io")(labels())
-    assert signed_in["arc_ctx_user"] == "ada@x.io" and "arc_ctx_actor" not in signed_in
+    signed_in = _in_context(request_id="r1", user="ada")(labels())
+    assert signed_in["arc_ctx_user"] == "ada" and "arc_ctx_actor" not in signed_in
 
     set_process_actor("cli:worker@other-host")  # the worker process's own actor must not win
 

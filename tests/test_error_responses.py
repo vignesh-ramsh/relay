@@ -26,7 +26,7 @@ class _Authn:
         roles = dict(scope["headers"]).get(b"x-roles")
         if roles is None:
             return None
-        return SimpleNamespace(user_id="u1", email="a@example.test", roles=roles.decode().split(","))
+        return SimpleNamespace(user_id="u1", username="a", email="a@example.test", roles=roles.decode().split(","))
 
 
 class _Kernel:
