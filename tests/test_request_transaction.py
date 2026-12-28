@@ -212,7 +212,7 @@ def test_waits_inside_a_call_end(monkeypatch):
                 nonlocal inside
                 async with relay._request_transaction():
                     async with relay.lock("cap"):
-                        if await relay.sql_val("SELECT count(*) FROM t_req") == 0:
+                        if (await relay.sql("SELECT count(*) AS n FROM t_req"))[0]["n"] == 0:
                             await relay.save("t_req", {"name": f"n{inside}"})
                             inside += 1
                     async with relay.lock("cap"):  # its own lock again: kept, not waited for

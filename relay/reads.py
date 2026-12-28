@@ -435,14 +435,3 @@ class ReadsMixin:
         async with self._connection(new_transaction=new_transaction, write=_changes_data(statement)) as conn:
             rows = await conn.fetch(statement, *params)
         return [dict(r) for r in rows]
-
-    async def sql_one(
-        self, statement: str, *params: Any, new_transaction: bool = False
-    ) -> dict | None:
-        async with self._connection(new_transaction=new_transaction, write=_changes_data(statement)) as conn:
-            row = await conn.fetchrow(statement, *params)
-        return dict(row) if row else None
-
-    async def sql_val(self, statement: str, *params: Any, new_transaction: bool = False) -> Any:
-        async with self._connection(new_transaction=new_transaction, write=_changes_data(statement)) as conn:
-            return await conn.fetchval(statement, *params)

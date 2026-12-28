@@ -517,10 +517,11 @@ total = await arc.relay.count("employee", filters)
 ```
 
 `count()` counts rows, not unique values. For the total behind a
-`distinct=True` list, count them with `sql_val()`:
+`distinct=True` list, count them with `sql()` (§2.10):
 
 ```python
-total = await arc.relay.sql_val('SELECT count(DISTINCT "department_id") FROM "employee"')
+rows = await arc.relay.sql('SELECT count(DISTINCT "department_id") AS total FROM "employee"')
+total = rows[0]["total"]
 ```
 
 ### 2.8 `await arc.relay.aggregate(table, ...)`
@@ -604,7 +605,7 @@ whose reference is empty gives `None` for each flat key, and a dict of
 One hop only — `field` must be a plain `REFERENCE` column on the table
 you're querying, not a dotted path, and not another `resolve(...)`.
 
-### 2.10 `await arc.relay.sql(statement, *params)` / `sql_one` / `sql_val`
+### 2.10 `await arc.relay.sql(statement, *params)`
 
 **What it does:** The raw-SQL escape hatch, for the minority of queries the
 bounded engine above deliberately doesn't try to cover (complex joins,
@@ -616,9 +617,21 @@ yourself.
 
 ```python
 rows = await arc.relay.sql('SELECT * FROM "employee" WHERE salary > $1', 50000)
-row = await arc.relay.sql_one('SELECT * FROM "employee" WHERE id = $1', employee_id)
-count = await arc.relay.sql_val('SELECT count(*) FROM "employee"')
 ```
+
+**What it returns:** always a list of rows (each a dict), empty when nothing
+matches. It is the only raw-SQL method, so take what you need from the list:
+
+```python
+rows = await arc.relay.sql('SELECT * FROM "employee" WHERE id = $1', employee_id)
+row = rows[0] if rows else None
+
+rows = await arc.relay.sql('SELECT count(*) AS total FROM "employee"')
+total = rows[0]["total"]
+```
+
+`count(*)` and other aggregates without `GROUP BY` always give one row. Name the
+column with `AS` to read it by that name.
 
 In an API call, a statement that starts with `INSERT`, `UPDATE`, `DELETE` or
 `MERGE` (or a `WITH` containing one) is part of the call's transaction like
@@ -1937,7 +1950,7 @@ Postgres's own row lock and so also works across worker processes without
 | Just a yes/no — does at least one row match                  | `await arc.relay.exists(table, filters)`             |
 | GROUP BY + count/sum/avg/min/max                             | `await arc.relay.aggregate(table, ...)`              |
 | Pull fields off a related row (one hop)                      | `arc.relay.resolve(field, subfields, flat=True)`; `(column, alias)` pairs rename |
-| Raw SQL escape hatch                                          | `await arc.relay.sql(...)` / `.sql_one(...)` / `.sql_val(...)` |
+| Raw SQL escape hatch                                          | `await arc.relay.sql(...)` |
 | Every column name on a table                                   | `arc.relay.all_columns(table)`                       |
 | Load hook files for a table                                    | `relay.register_hooks(dir)`                          |
 | Attach behavior to a save/delete                                | `@arc.relay.validate` / `.before_save` / `.after_save` / `.before_delete` / `.after_delete` / `.after_commit` / `.on_rollback` |

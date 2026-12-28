@@ -57,7 +57,7 @@ def register_functions():
         await add(n + "-a")
         return {
             "count": await arc.relay.count("trialorder", {"number": n + "-a"}),
-            "sql": await arc.relay.sql_val("select count(*) from trialorder where number = $1", n + "-a"),
+            "sql": (await arc.relay.sql("select count(*) as n from trialorder where number = $1", n + "-a"))[0]["n"],
         }
 
     @api

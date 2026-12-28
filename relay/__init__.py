@@ -347,7 +347,7 @@ class RelayProvider(
 
     # all_columns/_resolve_and_cap_list_limit and the full Query Engine
     # (get, list, _select, _shape_row, _resolve_fields, count,
-    # aggregate, resolve, sql, sql_one, sql_val — docs/arc.MD §3.4) now
+    # aggregate, resolve, sql — docs/arc.MD §3.4) now
     # live in relay/reads.py's ReadsMixin — RelayProvider inherits from it,
     # see the class declaration below.
 
