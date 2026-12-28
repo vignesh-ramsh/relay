@@ -436,6 +436,7 @@ class CrudMixin:
         )
         token = _skip_hook_events.set(skip)
         try:
+            table = self._psqldb.schema(table).table  # the real name: hooks, locks and SQL all go by it
             self._check_match_on("save", table, match_on, [data])
             self._check_output("save", table, output)
             if data.get("id") is not None:
@@ -551,7 +552,7 @@ class CrudMixin:
         )
         token = _skip_hook_events.set(skip)
         try:
-            self._psqldb.schema(table)
+            table = self._psqldb.schema(table).table  # the real name: hooks, locks and SQL all go by it
             ctx = HookContext(table=table)
             dry_run = _dry_run.get()
             async with self._postcommit_scope(
@@ -682,7 +683,7 @@ class CrudMixin:
         )
         token = _skip_hook_events.set(skip)
         try:
-            self._psqldb.schema(table)
+            table = self._psqldb.schema(table).table  # the real name: hooks, locks and SQL all go by it
             self._check_match_on("save_many", table, match_on, rows)
             query.validate_limit(limit)
             self._check_output("save_many", table, output)
@@ -898,7 +899,7 @@ class CrudMixin:
         )
         token = _skip_hook_events.set(skip)
         try:
-            self._psqldb.schema(table)
+            table = self._psqldb.schema(table).table  # the real name: hooks, locks and SQL all go by it
             if not ids:
                 return
             need_old = self._has_hooks(table, PRECOMMIT_EVENTS | POSTCOMMIT_EVENTS)

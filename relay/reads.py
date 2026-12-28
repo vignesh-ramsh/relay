@@ -164,10 +164,8 @@ class ReadsMixin:
         """Single row. `filters` is the same filter dict list() takes (see
         the query docs; the first match is returned), or — as a shortcut for
         the commonest lookup — a bare row id (a UUID/str), meaning
-        {"id": that}. The order is always (table, filters, fields); passing
-        them the other way round raises a QueryError saying so. When
-        several rows match, which one you get is not defined unless the
-        filter pins a single row — filter on a unique field or the id. `fields` is the same query-engine-native
+        {"id": that}. A filter dict and the fields list may come in either
+        order. When several rows match, you get the newest one. `fields` is the same query-engine-native
         projection list() takes, including arc.relay.resolve(...) entries
         — REQUIRED, no wildcard (see query.build_select): name the exact
         columns you want, or pass arc.relay.all_columns(table) for the
@@ -178,7 +176,7 @@ class ReadsMixin:
             await arc.relay.get("employee", {"employee_code": "E001"},
                                  ["full_name", arc.relay.resolve("department", ["dept_name", "code"])])
         """
-        self._psqldb.schema(table)  # SchemaError early if unknown, before building anything
+        table = self._psqldb.schema(table).table  # UnknownTable early, before building anything
         filters, fields = self._arrange(filters, fields)
         filters = self._lookup_filters("get", filters)
         rows = await self._select(
@@ -213,9 +211,14 @@ class ReadsMixin:
         QueryError past the configured max — `relay_list_max_limit`,
         1000 out of the box), or `limit=None` to mean it literally: fetch
         everything that matches `filters`, no cap at all — still
-        available, just no longer the default."""
-        self._psqldb.schema(table)
+        available, just no longer the default.
+
+        filters (a dict) and fields (a list) may come in either order, and with no
+        filters the fields may stand alone: list("payments", ["id"])."""
+        table = self._psqldb.schema(table).table
         filters, fields = self._arrange(filters, fields)
+        if fields is None and isinstance(filters, (list, tuple)):
+            filters, fields = None, filters  # list("payments", ["id"]): a list is never a filter
         return await self._select(
             table,
             filters=filters,
@@ -240,6 +243,7 @@ class ReadsMixin:
         new_transaction: bool = False,
     ) -> list[dict]:
         schema = self._psqldb.schema(table)
+        table = schema.table
         sql, params = query.build_select(
             table,
             schema,
@@ -308,6 +312,7 @@ class ReadsMixin:
         self, table: str, filters: dict[str, Any] | None = None, *, new_transaction: bool = False
     ) -> int:
         schema = self._psqldb.schema(table)
+        table = schema.table
         sql, params = query.build_count(
             table, schema, filters=filters, ref_columns=self._psqldb.ref_columns()
         )
@@ -331,6 +336,7 @@ class ReadsMixin:
         deserializing) a whole row's worth of columns just to check it's
         not None."""
         schema = self._psqldb.schema(table)
+        table = schema.table
         filters = self._lookup_filters("exists", filters)
         sql, params = query.build_exists(
             table, schema, filters=filters, ref_columns=self._psqldb.ref_columns()
@@ -352,6 +358,7 @@ class ReadsMixin:
         table's aggregate). `group_by` given -> a list of dicts, one per
         group. No HAVING, no resolve() — see query.py's module docstring."""
         schema = self._psqldb.schema(table)
+        table = schema.table
         sql, params = query.build_aggregate(
             table,
             schema,

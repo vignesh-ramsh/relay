@@ -7,7 +7,7 @@ import pytest
 
 from relay import RelayProvider, query
 
-SCHEMA = SimpleNamespace(columns_by_name={"id": None, "code": None, "dept_name": None}, fields=[], unique_together=[])
+SCHEMA = SimpleNamespace(table="department", columns_by_name={"id": None, "code": None, "dept_name": None}, fields=[], unique_together=[])
 DATA = {"code": "AT", "dept_name": "Automation Software"}
 NOT_A_LIST = "match_on must be a non-empty list of field names"
 

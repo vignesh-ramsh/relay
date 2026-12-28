@@ -162,7 +162,7 @@ class FakePgdb:
         self._pool = pool
 
     def schema(self, table):
-        return SimpleNamespace(fields=[], unique_together=[], columns_by_name=dict.fromkeys(["id", "title", "note"]))
+        return SimpleNamespace(table=table, fields=[], unique_together=[], columns_by_name=dict.fromkeys(["id", "title", "note"]))
 
     @asynccontextmanager
     async def acquire(self):

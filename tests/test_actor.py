@@ -25,7 +25,7 @@ class RecordingPgdb:
         self.calls = []
 
     def schema(self, table):
-        return SimpleNamespace(fields=[], unique_together=[])
+        return SimpleNamespace(table=table, fields=[], unique_together=[])
 
     @asynccontextmanager
     async def acquire(self):

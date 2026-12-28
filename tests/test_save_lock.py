@@ -29,7 +29,7 @@ class FakePgdb:
     def schema(self, table):
         if table != "t_doc":
             raise KeyError(table)
-        return SimpleNamespace(fields=[], unique_together=[], columns_by_name=dict.fromkeys(["id", "title", "version"]))
+        return SimpleNamespace(table=table, fields=[], unique_together=[], columns_by_name=dict.fromkeys(["id", "title", "version"]))
 
     @asynccontextmanager
     async def acquire(self):

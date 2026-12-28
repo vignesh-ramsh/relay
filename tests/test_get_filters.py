@@ -39,6 +39,28 @@ def test_arrange_swaps_only_a_list_in_the_filters_place_with_a_dict_in_the_field
     assert a("some-id", ["x"]) == ("some-id", ["x"])
 
 
+@pytest.mark.parametrize(("args", "filters", "fields"), [
+    ((["id"],), None, ["id"]),  # the fields alone
+    ((("id",),), None, ("id",)),
+    ((["id"], {"code": "E1"}), {"code": "E1"}, ["id"]),
+    (({"code": "E1"}, ["id"]), {"code": "E1"}, ["id"]),
+    ((None, ["id"]), None, ["id"]),
+    # not clear what was meant: left for the normal checks to refuse
+    (({"code": "E1"},), {"code": "E1"}, None),
+    ((["id"], ["code"]), ["id"], ["code"]),
+])
+def test_list_takes_filters_and_fields_in_either_order_or_the_fields_alone(args, filters, fields):
+    class Reads(ReadsMixin):
+        _psqldb = SimpleNamespace(schema=lambda table: SimpleNamespace(table=table))
+        _resolve_and_cap_list_limit = staticmethod(lambda limit: 20)
+
+        async def _select(self, table, **options):
+            return options
+
+    got = asyncio.run(Reads().list("employee", *args))
+    assert (got["filters"], got["fields"]) == (filters, fields)
+
+
 @pytest.mark.parametrize("bad", [["full_name"], ("a", "b"), 5, None])
 def test_lookup_filters_rejects_other_shapes_and_names_the_order(bad):
     with pytest.raises(QueryError, match=r"get\(table, filters, fields\)"):

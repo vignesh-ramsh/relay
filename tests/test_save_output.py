@@ -27,7 +27,7 @@ def test_a_bad_output_is_refused_before_anything_is_written(many, output, messag
     from relay.query import QueryError
 
     # a pgdb with no write methods: reaching any of them would fail the test with an AttributeError
-    pgdb = SimpleNamespace(schema=lambda table: SimpleNamespace(fields=[], unique_together=[], columns_by_name=COLUMNS))
+    pgdb = SimpleNamespace(schema=lambda table: SimpleNamespace(table=table, fields=[], unique_together=[], columns_by_name=COLUMNS))
     relay = RelayProvider(SimpleNamespace(get=lambda name: pgdb, has=lambda name: False))
     call = relay.save_many("t_doc", [{"title": "a"}], output=output) if many else relay.save("t_doc", {"title": "a"}, output=output)
 

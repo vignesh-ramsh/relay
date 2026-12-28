@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from pgdb.fields import to_table_name
+
 from .ambient import _skip_hook_events
 from .shapes import HookContext, HookEvent, HookFn
 
@@ -60,6 +62,7 @@ class HooksMixin:
 
     def add_hook(self, table: str, event: HookEvent, fn: HookFn) -> HookFn:
         """Callable directly, and what the decorators below delegate to."""
+        table = to_table_name(table)
         self._hooks.setdefault((table, event), []).append(fn)
         plugin = self._loading_plugin or self._kernel.current_plugin() or "<direct>"
         self._hook_origins.append((table, event, fn, plugin))

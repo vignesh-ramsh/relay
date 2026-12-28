@@ -31,7 +31,7 @@ class FakePgdb:
         self._pool = pool
 
     def schema(self, table):
-        return SimpleNamespace(fields=[], unique_together=[], columns_by_name=dict.fromkeys(["id", "name"]))
+        return SimpleNamespace(table=table, fields=[], unique_together=[], columns_by_name=dict.fromkeys(["id", "name"]))
 
     def ref_columns(self):
         return {}
