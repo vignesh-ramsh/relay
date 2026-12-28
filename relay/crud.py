@@ -269,8 +269,10 @@ class CrudMixin:
         because which one applies depends on what this lookup finds —
         save() itself doesn't know insert-vs-update for a match_on call
         until this runs."""
-        matches = await self.list(
-            table, filters=filters, fields=["id"], limit=2, new_transaction=new_transaction
+        # Not list(): it sorts, which can only slow this down — two matches are refused, whichever they are.
+        matches = await self._select(
+            table, filters=filters, fields=["id"], order_by=None, limit=2, offset=0, distinct=False,
+            new_transaction=new_transaction,
         )
         if len(matches) > 1:
             raise query.QueryError(

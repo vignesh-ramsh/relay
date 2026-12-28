@@ -400,8 +400,7 @@ returns the same row even after other rows are edited. (A table whose ids
 were generated some other way, such as random UUIDs, still gets one stable
 answer, but "highest id" does not mean "newest".) This only makes the
 answer repeatable. Filter on a unique field, or the id, when you need one
-particular row. `list()` is different: with no `order_by` it applies no
-order at all (§2.6).
+particular row. `list()` puts its rows in the same order (§2.6).
 
 **Argument order.** It is `get(table, filters, fields)`. A call that gives
 them the wrong way round, a list where the filters go and a dict or a row id
@@ -435,10 +434,17 @@ second too, and take no fields. A list/dict pair in the wrong places is put
 right, as for `get()`. With no filters, `list("employee", ["full_name"])` works too:
 a list in second place on its own is the fields.
 
-**No order unless you ask.** Without `order_by`, `list()` sends no
-`ORDER BY`: the rows can come back in a different order from one call to the
-next, and paging with `limit`/`offset` can then repeat or skip rows. Always
-pass `order_by` when you page.
+**Newest first unless you ask otherwise.** Without `order_by`, `list()` sorts
+by `id` descending, as `get()` does, so `limit`/`offset` pages neither repeat
+nor skip a row while the table stays the same. An `order_by` of yours replaces
+it; end it with `"id"` or `"-id"` when several rows can share a value and you
+page. One exception: a `distinct=True` list without `id` among its `fields` is
+not sorted, because PostgreSQL can't sort distinct rows by a column that isn't
+selected.
+
+On a very large table, a filter that matches nothing (or only old rows) makes
+PostgreSQL walk the whole `id` index looking for the newest ones. If a call like
+that is slow, add an index on the filter field and `id` together.
 
 **When to use it:** Any "give me several rows matching X" read.
 

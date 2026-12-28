@@ -60,6 +60,11 @@ MAX_LIST_LIMIT = 1000
 _UNSET_LIMIT = object()
 
 
+def _selects_id(fields: Any) -> bool:
+    """Whether the table's own `id` is one of `fields`, under its own name or another."""
+    return isinstance(fields, (list, tuple)) and any(f == "id" or (isinstance(f, tuple) and f[:1] == ("id",)) for f in fields)
+
+
 _CHANGES_DATA = re.compile(
     r"(?:\s|\(|--[^\n]*\n|/\*.*?\*/)*"
     r"(?:(?:insert|update|delete|merge)\b|(?:select|with)\b.*?\bfor\s+(?:no\s+key\s+)?update\b|with\b.*?\b(?:insert\s+into|update\s+(?:only\s+)?[\w\"]|delete\s+from|merge\s+into))",
@@ -220,11 +225,18 @@ class ReadsMixin:
         available, just no longer the default.
 
         filters (a dict) and fields (a list) may come in either order, and with no
-        filters the fields may stand alone: list("payments", ["id"])."""
-        table = self._psqldb.schema(table).table
+        filters the fields may stand alone: list("payments", ["id"]).
+
+        With no `order_by` the newest rows come first (ids are time-ordered UUIDv7), as
+        in get(). Only a `distinct` list without `id` among its fields stays unsorted:
+        PostgreSQL can't sort distinct rows by a column that isn't selected."""
+        schema = self._psqldb.schema(table)
+        table = schema.table
         filters, fields = self._arrange(filters, fields)
         if fields is None and isinstance(filters, (list, tuple)):
             filters, fields = None, filters  # list("payments", ["id"]): a list is never a filter
+        if not order_by and "id" in schema.columns_by_name and (not distinct or _selects_id(fields)):
+            order_by = ["-id"]
         return await self._select(
             table,
             filters=filters,

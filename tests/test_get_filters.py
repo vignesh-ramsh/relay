@@ -1,6 +1,6 @@
 """get()/exists() take `filters` (a dict or a bare id), like every other read. filters and fields are positional
 on get/list, a call that gives them the wrong way round is put right, and get() with several matches
-always returns the newest row (ORDER BY id DESC).
+always returns the newest row (ORDER BY id DESC), as list() does first when it is given no order_by.
 
 The shape checks are pure; the lookups need a scratch PostgreSQL in ARC_TEST_PG_DSN (skipped otherwise)."""
 
@@ -51,7 +51,7 @@ def test_arrange_swaps_only_a_list_in_the_filters_place_with_a_dict_in_the_field
 ])
 def test_list_takes_filters_and_fields_in_either_order_or_the_fields_alone(args, filters, fields):
     class Reads(ReadsMixin):
-        _psqldb = SimpleNamespace(schema=lambda table: SimpleNamespace(table=table))
+        _psqldb = SimpleNamespace(schema=lambda table: SimpleNamespace(table=table, columns_by_name={"id": None}))
         _resolve_and_cap_list_limit = staticmethod(lambda limit: 20)
 
         async def _select(self, table, **options):
@@ -59,6 +59,29 @@ def test_list_takes_filters_and_fields_in_either_order_or_the_fields_alone(args,
 
     got = asyncio.run(Reads().list("employee", *args))
     assert (got["filters"], got["fields"]) == (filters, fields)
+
+
+@pytest.mark.parametrize(("options", "columns", "order"), [
+    ({}, ["id", "code"], ["-id"]),
+    ({"order_by": []}, ["id", "code"], ["-id"]),
+    ({"order_by": ["code"]}, ["id", "code"], ["code"]),  # the caller's order is used as it is
+    ({"limit": None}, ["id", "code"], ["-id"]),
+    # distinct rows can only be sorted by what is selected
+    ({"distinct": True}, ["id", "code"], None),
+    ({"distinct": True, "fields": ["code", "id"]}, ["id", "code"], ["-id"]),
+    ({"distinct": True, "fields": [("id", "key")]}, ["id", "code"], ["-id"]),
+    ({"distinct": True, "order_by": ["code"]}, ["id", "code"], ["code"]),
+    ({}, ["code"], None),  # a table with no id
+])
+def test_list_gives_the_newest_rows_first_unless_an_order_is_given(options, columns, order):
+    class Reads(ReadsMixin):
+        _psqldb = SimpleNamespace(schema=lambda table: SimpleNamespace(table=table, columns_by_name=dict.fromkeys(columns)))
+        _resolve_and_cap_list_limit = staticmethod(lambda limit: 20)
+
+        async def _select(self, table, **options):
+            return options
+
+    assert asyncio.run(Reads().list("employee", **{"fields": ["code"], **options}))["order_by"] == order
 
 
 @pytest.mark.parametrize("bad", [["full_name"], ("a", "b"), 5, None])
@@ -170,6 +193,17 @@ def test_get_and_exists_with_filters(tmp_path):
             # several matches: get() returns the newest (highest id), every time
             for _ in range(3):
                 assert await relay.get("t_get", {"full_name": "Dup"}, ["code"]) == {"code": "NEW"}
+            # list() gives the newest first too, and the same rows page after page
+            async def codes(**options):
+                return [r["code"] for r in await relay.list("t_get", {"full_name": "Dup"}, ["code"], **options)]
+
+            assert await codes() == ["NEW", "OLD"]
+            assert [await codes(limit=1, offset=n) for n in (0, 1)] == [["NEW"], ["OLD"]]
+            assert await codes(order_by=["id"]) == ["OLD", "NEW"]
+            assert sorted(await codes(distinct=True)) == ["NEW", "OLD"]  # refused by PostgreSQL if it were sorted by id
+            assert await relay.list("t_get", {"full_name": "Dup"}, ["full_name"], distinct=True) == [{"full_name": "Dup"}]
+            both = await relay.list("t_get", {"full_name": "Dup"}, [("id", "key"), "code"], distinct=True)
+            assert [r["code"] for r in both] == ["NEW", "OLD"]
             # the old name is gone
             with pytest.raises(TypeError):
                 await relay.get("t_get", key={"code": "E1"}, fields=["code"])
