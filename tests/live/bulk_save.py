@@ -174,11 +174,25 @@ async def decimals(check):
     check("save_many: a limit that is no number is refused", got is not None and await items() == ["second"], got)
 
 
+async def rows_with_different_fields(check):
+    """A bulk load where each row brings only the details it has."""
+    await fresh()
+    result = await arc.relay.save_many("trialline", [{"item": "a", "weight": 1.0}, {"item": "b"}, {"item": "c", "price": "2.50"}], output=["item"])
+    got = [(row["item"], row["weight"], row["price"]) for row in await lines()]
+    check("rows with different fields are all added", (result["count"], got) == (3, [("a", 1.0, None), ("b", None, None), ("c", None, Decimal("2.50"))]), got)
+    check("the ids come back with their own rows", sorted(row["item"] for row in result["rows"]) == ["a", "b", "c"], result)
+    by_item = {row["item"]: row["id"] for row in result["rows"]}
+    await arc.relay.save_many("trialline", [{"id": by_item["a"], "item": "a2"}, {"id": by_item["b"], "weight": 2.0}, {"item": "d"}])
+    got = [(row["item"], row["weight"], row["price"]) for row in await lines()]
+    check("changed and added together: each row only what it names", got == [("a2", 1.0, None), ("b", 2.0, None), ("c", None, Decimal("2.50")), ("d", None, None)], got)
+
+
 async def main(check):
     await values_written_another_way(check)
     await decimals(check)
     await matching(check)
     await what_hooks_are_told(check)
+    await rows_with_different_fields(check)
 
 
 run_checks(main)

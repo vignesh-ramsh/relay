@@ -309,6 +309,28 @@ order you passed them: put a business key in `output` to tell them apart.
 `output=[]` gives the ids alone. `count` is rows written, so a `match_on`
 that updates several records counts each of them.
 
+**Rows may have different fields.** Each row is saved as `save()` would save it
+on its own, so a batch can carry only the details each row has:
+
+```python
+await arc.relay.save_many(
+    "employee",
+    [
+        {"employee_code": "E003", "full_name": "C", "disability": "Low vision"},
+        {"employee_code": "E004", "full_name": "D"},
+        {"id": existing_id, "status": "Left"},   # changes status, nothing else
+    ],
+)
+```
+
+- **A new row:** a field it leaves out, or sends empty (`None` or blank text),
+  gets the column's default. With no default it is stored as you sent it, or
+  `NULL` when left out. So an insert cannot put `NULL` into a column that has a
+  default; update the row afterwards if you need that. `save()` does the same.
+- **An existing row:** a field it leaves out keeps its value. A field sent as
+  `None` is cleared; no default is put back.
+- A required field with no default that a new row lacks refuses the whole batch.
+
 **One real difference from `save()`:** with `match_on`, if MORE than one
 existing row matches for a given input row, `save_many()` updates **all**
 of them (an intentional fan-out) — `save()` would instead raise an error.
