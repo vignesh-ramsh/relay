@@ -67,8 +67,14 @@ def test_lookup_filters_rejects_other_shapes_and_names_the_order(bad):
         ReadsMixin._lookup_filters("get", bad)
 
 
+def test_exists_says_it_takes_no_fields():
+    with pytest.raises(QueryError, match=r"exists\(table, filters\) takes no fields") as refused:
+        ReadsMixin._lookup_filters("exists", ["full_name"])
+    assert "third place" not in str(refused.value)
+
+
 def test_filters_must_be_a_dict():
-    with pytest.raises(QueryError, match="filters must be a dict"):
+    with pytest.raises(QueryError, match=r"filters must be a dict .* only get\(\) and list\(\) take them"):
         parse_filters(SimpleNamespace(), ["status"])
 
 
@@ -138,11 +144,17 @@ def test_get_and_exists_with_filters(tmp_path):
 
             # filters and fields the wrong way round are put right
             assert await relay.get("t_get", ["full_name"], {"code": "E1"}) == {"full_name": "Ann"}
+            assert await relay.get("t_get", ["code"], row_id) == {"code": "E2"}  # a row id too
+            assert await relay.get("t_get", ("code",), str(row_id)) == {"code": "E2"}
             rows = await relay.list("t_get", ["code"], {"full_name": "Bob"})   # swapped
             assert rows == [{"code": "E2"}]
             # what cannot be a swap still fails clearly
             with pytest.raises(QueryError, match=r"get\(table, filters, fields\)"):
                 await relay.get("t_get", ["full_name"])
+            with pytest.raises(QueryError, match="only get\\(\\) and list\\(\\) take them"):
+                await relay.count("t_get", ["full_name"])
+            with pytest.raises(QueryError, match="takes no fields"):
+                await relay.exists("t_get", ["full_name"])
             with pytest.raises(QueryError, match="'fields' must be a list"):
                 await relay.get("t_get", {"code": "E1"}, {"code": "E1"})
 

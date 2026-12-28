@@ -142,14 +142,18 @@ class ReadsMixin:
     @staticmethod
     def _lookup_filters(caller: str, filters: Any) -> dict[str, Any]:
         """get()/exists() take a filter dict or, as a shortcut, a bare row id."""
+        usage = (
+            "The order is get(table, filters, fields) — if that is the fields list, it belongs in third place."
+            if caller == "get"
+            else f"{caller}(table, filters) takes no fields."
+        )
         if isinstance(filters, dict):
             return filters
         if isinstance(filters, (str, UUID)):
             return {"id": filters}
         raise query.QueryError(
             f"{caller}(): the second argument must be a filter dict such as {{'employee_code': 'E001'}} "
-            f"or a row id (a string/UUID), got {type(filters).__name__} {filters!r}. The order is "
-            f"{caller}(table, filters, fields) — if that is the fields list, it belongs in third place.",
+            f"or a row id (a string/UUID), got {type(filters).__name__} {filters!r}. {usage}",
             public="Invalid 'filters'.",
         )
 
@@ -164,7 +168,7 @@ class ReadsMixin:
         """Single row. `filters` is the same filter dict list() takes (see
         the query docs; the first match is returned), or — as a shortcut for
         the commonest lookup — a bare row id (a UUID/str), meaning
-        {"id": that}. A filter dict and the fields list may come in either
+        {"id": that}. The filter (or id) and the fields list may come in either
         order. When several rows match, you get the newest one. `fields` is the same query-engine-native
         projection list() takes, including arc.relay.resolve(...) entries
         — REQUIRED, no wildcard (see query.build_select): name the exact
@@ -178,6 +182,8 @@ class ReadsMixin:
         """
         table = self._psqldb.schema(table).table  # UnknownTable early, before building anything
         filters, fields = self._arrange(filters, fields)
+        if isinstance(filters, (list, tuple)) and isinstance(fields, (str, UUID)):
+            filters, fields = fields, filters  # the fields first, then a row id
         filters = self._lookup_filters("get", filters)
         rows = await self._select(
             table,

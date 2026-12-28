@@ -404,8 +404,8 @@ particular row. `list()` is different: with no `order_by` it applies no
 order at all (§2.6).
 
 **Argument order.** It is `get(table, filters, fields)`. A call that gives
-them the wrong way round, a list where the filters go and a dict where the
-fields go, is put right automatically, because that combination cannot mean
+them the wrong way round, a list where the filters go and a dict or a row id
+where the fields go, is put right automatically, because that combination cannot mean
 anything else. Anything else that is the wrong shape (a missing filters
 argument, a non-list `fields`) raises a `QueryError` that names the right
 order.
@@ -431,7 +431,9 @@ employee = await arc.relay.get("employee", employee_id, all_fields)
 naming them. Everything after them (`order_by`, `limit`, `offset`,
 `distinct`, `new_transaction`) must be named. `count(table, filters)`, `exists(table, filters)` and
 `aggregate(table, filters, *, group_by=..., aggregates=...)` take `filters`
-second too. A list/dict pair in the wrong places is put right, as for `get()`.
+second too, and take no fields. A list/dict pair in the wrong places is put
+right, as for `get()`. With no filters, `list("employee", ["full_name"])` works too:
+a list in second place on its own is the fields.
 
 **No order unless you ask.** Without `order_by`, `list()` sends no
 `ORDER BY`: the rows can come back in a different order from one call to the
@@ -1949,7 +1951,7 @@ site.
   A non-dict `filters`, a non-list `fields` or `order_by`, an alias that is
   not a plain identifier, or two columns on one output key raises a
   `QueryError` naming the mistake. A list/dict pair given in the wrong order
-  to `get` or `list` is put right.
+  to `get` or `list` is put right, and so is a list and a row id given to `get`.
 - **A Struct payload parameter beside any non-injected parameter is refused
   at registration** (§5.2): the other parameter could never receive a
   value. Tests: `tests/test_whitelist_payload_params.py`.

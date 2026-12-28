@@ -314,7 +314,7 @@ def parse_filters(
         raise QueryError(
             f"filters must be a dict such as {{'status': 'Active'}}, got "
             f"{type(filters).__name__} {filters!r} — if you meant to pass fields, "
-            f"they go in the fields position, after the filters.",
+            f"only get() and list() take them.",
             public="Invalid 'filters'.",
         )
     if not filters:
