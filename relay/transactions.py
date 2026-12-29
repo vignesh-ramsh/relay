@@ -82,7 +82,7 @@ class TransactionsMixin:
         enforced by the database, not by a Python timer that could leave the
         statement running). Either way a lock that could not be taken is a 409
         RelayError (code `busy`), and a deadlock Postgres broke by
-        aborting this write is a 409 too (code `deadlock`): both mean "someone
+        aborting this write is a 409 too (also `busy`): both mean "someone
         else is working on this row, try again".
 
         A row that does not exist locks nothing and returns normally; the

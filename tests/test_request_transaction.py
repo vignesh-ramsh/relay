@@ -252,6 +252,46 @@ def test_hooks_and_callbacks_follow_the_commit(monkeypatch):
 
 
 @needs_pg
+def test_two_tasks_of_a_call_that_wait_for_each_other(monkeypatch):
+    """One is inside a save (it has the call's connection) and wants the lock; the other has the lock and wants to
+    save. The first gives up, the second goes on."""
+    from relay import RelayError
+
+    async def run():
+        async with _relay(monkeypatch) as (relay, _pool):
+            for wait, longest in ((0.4, 2), (0, 0.3)):
+                locked, connected = asyncio.Event(), asyncio.Event()
+
+                async def saves_and_wants_the_lock():
+                    async with relay._connection(write=True):
+                        connected.set()
+                        await locked.wait()
+                        async with relay.lock("x", timeout=wait):
+                            pass
+
+                async def has_the_lock_and_saves():
+                    async with relay.lock("x"):
+                        locked.set()
+                        await connected.wait()
+                        await relay.save("t_req", {"name": f"saved {wait}"})
+                        return "saved"
+
+                async def both():
+                    async with relay._request_transaction():
+                        return await asyncio.gather(
+                            saves_and_wants_the_lock(), has_the_lock_and_saves(), return_exceptions=True
+                        )
+
+                refused, saved = await asyncio.wait_for(both(), longest + 3)
+                assert isinstance(refused, RelayError) and (refused.status, refused.code) == (409, "busy")
+                assert saved == "saved"
+            assert await relay.names() == ["saved 0", "saved 0.4"]
+            assert relay._local_locks == {}
+
+    asyncio.run(run())
+
+
+@needs_pg
 def test_waits_inside_a_call_end(monkeypatch):
     from relay import RelayError
 

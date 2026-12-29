@@ -39,6 +39,17 @@ _held_locks: ContextVar[frozenset[tuple[str, asyncio.Task | None]]] = ContextVar
 
 _BUSY_ACTION = "This action is already in progress. Try again in a moment."
 
+
+def _busy(name: str, waited: float) -> RelayError:
+    return RelayError(
+        f"lock {name!r} is held by someone else "
+        + (f"and was not released within {waited:g}s — try again." if waited > 0 else "right now — try again."),
+        status=409,
+        code="busy",
+        public=_BUSY_ACTION,
+    )
+
+
 class CacheLockMixin:
     # Set by RelayProvider.__init__ — see relay/__init__.py for the full
     # reasoning behind each of these.
@@ -110,12 +121,13 @@ class CacheLockMixin:
 
     def lock(self, name: str, *, timeout: float = 10.0):
         """`async with arc.relay.lock("job:123"):` either way. redix-backed:
-        a real distributed lock, `timeout` is its auto-expiry lease (so a
-        crashed holder eventually releases it) and also how long to wait
-        for it. Local fallback: a plain `asyncio.Lock` — protects concurrent
-        tasks in THIS process only (two Gateway workers can both "hold" a
-        same-named lock at once); it waits at most `timeout` seconds for the
-        lock (0 = do not wait) and then raises RelayError 409 `lock_timeout`.
+        a real distributed lock, `timeout` is also its auto-expiry lease (so a
+        crashed holder eventually releases it). Local fallback: a plain
+        `asyncio.Lock` — protects concurrent tasks in THIS process only (two
+        Gateway workers can both "hold" a same-named lock at once).
+
+        It waits at most `timeout` seconds for the lock (0 = do not wait),
+        whoever holds it, and then raises RelayError 409 `busy`.
 
         Either way, asking for a lock this same task already holds raises
         RuntimeError at once: it could only ever wait for itself.
@@ -145,22 +157,23 @@ class CacheLockMixin:
 
     @contextlib.asynccontextmanager
     async def _lock_for_request(self, name: str, timeout: float):
-        inner = (
-            self._redix.lock(name, timeout=timeout)
-            if self._redix is not None
-            else self._local_lock_cm(name, timeout)
-        )
         scope = _request_scope.get()
         if scope is None or scope.closed:
-            async with inner as token:
+            async with self._real_lock(name, timeout, timeout) as token:
                 yield token
             return
         # Tasks of one call (asyncio.gather) take turns here first: the real lock may already be held by the
-        # call itself, which would otherwise wait for its own end.
-        async with scope.name_locks.setdefault(name, asyncio.Lock()):
+        # call itself, which would otherwise wait for its own end. The wait for a turn ends too: the task that has
+        # it may be waiting for the call's connection, and the one with the connection for this turn (a hook that
+        # takes the lock its caller's sibling holds).
+        give_up_at = time_module.monotonic() + timeout
+        turn = scope.name_locks.setdefault(name, asyncio.Lock())
+        await self._acquire_within(turn, name, timeout, timeout)
+        try:
             if name in scope.held_locks:
                 yield None
                 return
+            inner = self._real_lock(name, timeout, max(0.0, give_up_at - time_module.monotonic()))
             token = await inner.__aenter__()
             try:
                 yield token
@@ -168,6 +181,38 @@ class CacheLockMixin:
                 await self._leave_lock(scope, name, inner, exc)
                 raise
             await self._leave_lock(scope, name, inner, None)
+        finally:
+            turn.release()
+
+    @staticmethod
+    async def _acquire_within(lock: asyncio.Lock, name: str, wait: float, timeout: float) -> None:
+        """Take `lock`, waiting at most `wait` seconds (0: not at all). `timeout` is what the caller asked for, for
+        the message."""
+        if wait > 0:
+            try:
+                await asyncio.wait_for(lock.acquire(), wait)
+            except TimeoutError:
+                raise _busy(name, timeout) from None
+        elif lock.locked():
+            raise _busy(name, timeout)
+        else:
+            await lock.acquire()
+
+    def _real_lock(self, name: str, timeout: float, wait: float):
+        """The lock itself, on Redis or in this process. `wait` is what is left of `timeout`."""
+        return (self._redix_lock_cm if self._redix is not None else self._local_lock_cm)(name, timeout, wait)
+
+    @contextlib.asynccontextmanager
+    async def _redix_lock_cm(self, name: str, timeout: float, wait: float):
+        from redis.exceptions import LockError  # there when redix is
+
+        async with contextlib.AsyncExitStack() as stack:
+            lease = {"timeout": timeout} if timeout > 0 else {}  # 0 is "do not wait", not a lock that ends at once
+            try:
+                token = await stack.enter_async_context(self._redix.lock(name, **lease, blocking_timeout=wait))
+            except LockError:
+                raise _busy(name, timeout) from None
+            yield token
 
     @staticmethod
     async def _leave_lock(scope: Any, name: str, inner: Any, exc: BaseException | None) -> None:
@@ -177,7 +222,7 @@ class CacheLockMixin:
             await inner.__aexit__(type(exc) if exc else None, exc, exc.__traceback__ if exc else None)
 
     @contextlib.asynccontextmanager
-    async def _local_lock_cm(self, name: str, timeout: float):
+    async def _local_lock_cm(self, name: str, timeout: float, wait: float):
         # Refcounted: the entry lives while any task holds OR waits on the
         # lock, and is dropped when the last one leaves — a plain
         # setdefault() dict grew one permanent Lock per distinct name for
@@ -193,25 +238,7 @@ class CacheLockMixin:
             lock, count = entry
         self._local_locks[name] = (lock, count + 1)
         try:
-            if timeout > 0:
-                try:
-                    await asyncio.wait_for(lock.acquire(), timeout)
-                except TimeoutError:
-                    raise RelayError(
-                        f"lock {name!r} is held by someone else and was not released within {timeout:g}s — try again.",
-                        status=409,
-                        code="busy",
-                        public=_BUSY_ACTION,
-                    ) from None
-            elif lock.locked():
-                raise RelayError(
-                    f"lock {name!r} is held by someone else right now — try again.",
-                    status=409,
-                    code="busy",
-                    public=_BUSY_ACTION,
-                )
-            else:
-                await lock.acquire()
+            await self._acquire_within(lock, name, wait, timeout)
             try:
                 yield None
             finally:
