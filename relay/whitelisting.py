@@ -319,6 +319,19 @@ def _build_payload(wf: "WhitelistedFunction", kwargs: dict[str, Any]) -> Any:
     return msgspec.structs.replace(payload, **updates) if updates else payload
 
 
+def _typed_kwargs(wf: "WhitelistedFunction", kwargs: dict[str, Any]) -> dict[str, Any]:
+    """What arc.relay.call() gives the function: like a request's values, but only text is converted, because a caller
+    in Python passes real dates and ids. The payload may be given ready made, or as its fields."""
+    if wf.payload_type is None:
+        texts = {k: v for k, v in kwargs.items() if isinstance(v, str)}
+        _coerce_kwargs(wf, texts)
+        return {**kwargs, **texts}
+    if isinstance(kwargs.get(wf.payload_param), wf.payload_type):
+        return kwargs
+    injected = {k: v for k, v in kwargs.items() if k in _INJECTED_PARAM_NAMES}
+    return {wf.payload_param: _build_payload(wf, kwargs), **injected}
+
+
 def _accepts_authorize(add_route: Any) -> bool:
     """Whether the installed gateway's add_route takes an `authorize` hook. One that predates it does not,
     and passing it anyway would stop every route from registering."""
@@ -522,16 +535,25 @@ class WhitelistingMixin:
     def whitelisted(self) -> list[WhitelistedFunction]:
         return list(self._whitelisted.values())
 
-    async def call(self, name: str, **kwargs: Any) -> Any:
+    async def call(self, name: str, /, **kwargs: Any) -> Any:
         """Direct invocation — no RBAC check here. This is a trusted,
         server-side call (from the CLI, a queued task, another hook), not a
         public HTTP request; the role gate only applies at the Gateway
-        boundary a request actually crosses (see _wire_gateway_route)."""
+        boundary a request actually crosses (see _wire_gateway_route).
+
+        Text is converted to what the function's parameter says (a date, a
+        number), and a typed payload is built from the values, as for a
+        request; whatever is no text already is what the caller means it to
+        be. A value that does not fit is a RelayError 400."""
         wf = self._whitelisted.get(name)
         if wf is None:
             raise RelayError(
                 f"no whitelisted function named '{name}'", status=404, code="not_found", public="Not found."
             )
+        try:
+            kwargs = _typed_kwargs(wf, kwargs)
+        except arc.codec.CodecError as exc:
+            raise RelayError(f"{name}: {exc}", status=400, code="invalid_arguments", public="Invalid arguments.") from exc
         result = await wf.fn(**kwargs)
         if isinstance(result, RelayStream):
             # No open HTTP connection exists here to push chunks down (this

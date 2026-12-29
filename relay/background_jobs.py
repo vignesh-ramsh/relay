@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.util
+import inspect
 import json
 import sys
 import uuid
@@ -138,6 +139,11 @@ def _directly_in_request(waiters: Any) -> bool:
     """In an API function itself, not in a hook of one of its writes."""
     scope = _request_scope.get()
     return scope is not None and scope.waiters is waiters and _write_frame.get() is None
+
+
+# For a job queued with forget_args=True: once it has succeeded ($1 is how it ended), the row no longer holds what it
+# was given.
+_FORGET_ARGS = "payload = CASE WHEN $1::varchar = 'success' AND payload ? 'forget_args' THEN payload - 'args' - 'kwargs' ELSE payload END"
 
 
 def _storable(payload: dict) -> bool:
@@ -464,7 +470,7 @@ class BackgroundJobsMixin:
         return waiters is not None and not waiters.resolved and not _directly_in_request(waiters)
 
     def enqueue(
-        self, fn: Callable[..., Awaitable[Any]], *args: Any, queue: str = "default", **kwargs: Any
+        self, fn: Callable[..., Awaitable[Any]], *args: Any, queue: str = "default", forget_args: bool = False, **kwargs: Any
     ) -> asyncio.Task:
         """The one entry point for background work — declared ahead of
         time (`@arc.relay.task(...)`, a plugins/<plugin>/tasks/*.py file)
@@ -472,6 +478,9 @@ class BackgroundJobsMixin:
         anywhere: a whitelisted function, a hook, wherever). Docs/arc.MD
         §3.15 — this is deliberately the ONLY surface a business plugin
         should ever call for this; never `arc.lineup.*` directly.
+
+        `forget_args=True` is for a job that is given something private, such as an email: once it has succeeded, what
+        it was given is taken out of the job log. Until then it has to be there, or the job could not be run again.
 
         Four paths, in order:
         1. `fn` is already a `@arc.relay.task(...)`-declared task
@@ -600,7 +609,7 @@ class BackgroundJobsMixin:
             lineup = self._kernel.get("lineup")
             # Raises TypeError here, synchronously, before any Task exists, if `fn` can't be found again by
             # a worker process.
-            job = lineup.prepare_job(fn, args, kwargs, queue=queue)
+            job = lineup.prepare_job(fn, args, kwargs, queue=queue, forget_args=forget_args)
             gate = _await_gate(job.row)
 
             async def _handoff() -> Any:
@@ -627,6 +636,10 @@ class BackgroundJobsMixin:
             task.add_done_callback(_on_enqueue_done)
             return task
 
+        if inspect.isfunction(fn) and fn.__name__ != "<lambda>" and not inspect.iscoroutinefunction(inspect.unwrap(fn)):
+            # as lineup refuses it: it would run, and then be recorded as failed
+            raise TypeError(f"'{fn.__module__}.{fn.__qualname__}' can't be a job: write it as `async def`.")
+
         # Captured HERE, in the caller's own context, not inside the task —
         # _detach_request_scoped_state() deliberately leaves _call_context
         # alone, so reading it inside would work too, but capturing it at
@@ -646,6 +659,8 @@ class BackgroundJobsMixin:
                 "args": list(args),
                 "kwargs": kwargs,
             }
+            if forget_args:
+                payload["forget_args"] = True
             row = {
                 "task_name": f"{module_path}.{qualname}",
                 "queue": queue,
@@ -963,7 +978,7 @@ class BackgroundJobsMixin:
                 finished_at = arc.tz.utcnow()
                 updated = await conn.fetchval(
                     'UPDATE "_job_log" SET status=$1, error=$2, finished_at=$3, '
-                    "duration_ms=$4 WHERE id=$5 AND claim_token=$6 RETURNING id",
+                    f"duration_ms=$4, {_FORGET_ARGS} WHERE id=$5 AND claim_token=$6 RETURNING id",
                     status,
                     error,
                     finished_at,

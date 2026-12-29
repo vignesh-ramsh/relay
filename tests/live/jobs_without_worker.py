@@ -152,6 +152,22 @@ async def claims(check):
     got = await arc.relay._reap_stale_jobs(), await orders("L3"), await job_statuses("L3")
     check("and the next process runs it", got == (1, ["a", "b"], {"slow": "success"}), got)
 
+    def not_async(n):
+        pass
+
+    try:
+        arc.relay.enqueue(not_async, "K0")
+        got = None
+    except TypeError as error:
+        got = str(error)
+    check("a function without async is refused when it is queued", "write it as `async def`" in (got or ""), got)
+
+    for name, private, forgets in (("K1", True, True), ("K2", False, False)):
+        await arc.relay.enqueue(jobs.two, name, forget_args=private)
+        row = (await arc.pgdb.fetch("SELECT status, payload FROM _job_log WHERE payload->>'qualname' = 'two' ORDER BY queued_at DESC LIMIT 1"))[0]
+        got = row["status"], "args" not in row["payload"], len(await orders(name))
+        check(f"forget_args={private}: after a success the job log {'no longer ' if forgets else ''}has what it was given", got == ("success", forgets, 2), (got, row))
+
     task = arc.relay.enqueue(jobs.works_the_third_time, "L4", [0.05, 0.05])
     await task
     first = await job_statuses("L4")

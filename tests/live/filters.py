@@ -45,6 +45,15 @@ async def finds(check):
         ({"weight": {"range": [2, 3]}}, {"100x", "a_b"}),
         ({"weight": {"is_null": True}}, {"back\\slash"}),
         ({"weight": {"is_null": False}}, everything - {"back\\slash"}),
+        ({"weight": None}, {"back\\slash"}),
+        ({"weight": {"eq": None}}, {"back\\slash"}),
+        ({"weight": {"ne": None}}, everything - {"back\\slash"}),
+        ({"weight": {"in": [1, None]}}, {"100%", "back\\slash"}),
+        ({"weight": {"in": [None]}}, {"back\\slash"}),
+        ({"weight": {"not_in": [1, None]}}, everything - {"100%", "back\\slash"}),
+        ({"item": "x" * 5000}, set()),
+        ({"item": {"in": ["x" * 5000, "a_b"]}}, {"a_b"}),
+        ({"any_of": [{"weight": None}, {"weight": 1}]}, {"100%", "back\\slash"}),
         ({"any_of": [{"item": "a_b"}, {"weight": {"lt": 2}}]}, {"a_b", "100%"}),
         ({"note_title": "a", "any_of": [{"item": "a_b"}, {"weight": 1}]}, {"100%"}),
         ({"any_of": [{"note_title": "b", "weight": 3}, {"note_title": "a", "weight": 3}]}, {"a_b"}),
@@ -61,6 +70,10 @@ async def wrong_ones(check):
         {"weight": {"range": [1]}}, {"weight": {"range": 1}}, {"item": {"contains": 5, "like": 5}}, {"item": {"like": 5}},
         {"item": {"like": "x" * 201}}, {"item": {"like": "%_" * 6}}, {"any_of": []}, {"any_of": {"item": "a"}}, {"any_of": [{}]},
         {"any_of": ["item"]}, {"any_of": [{"any_of": [{"item": "a"}]}]}, {"any_of": [{"item": "a"}] * 11}, {"any_of": [{"nope": 1}]},
+        {"weight": "heavy"}, {"weight": {"gt": "1"}}, {"weight": 1.5}, {"weight": True}, {"weight": 2**80}, {"weight": {"in": [1, "x"]}},
+        {"weight": {"range": [1, None]}}, {"weight": {"gt": None}}, {"weight": {"contains": 1}}, {"weight": {"is_null": "false"}},
+        {"item": 5}, {"item": {"contains": None}}, {"item": "a\x00"}, {"day": "soon"}, {"day": "2026-01-01"}, {"id": "x"}, {"id": 5},
+        {"any_of": [{"weight": "heavy"}]},
     ):  # fmt: skip
         got = await refused(arc.relay.list("trialline", filters))
         check(f"refused: {str(filters)[:70]}", got == 400, got)

@@ -49,6 +49,7 @@ from typing import Any, Callable
 # implementation duplicating pgdb's own field/schema knowledge.
 from pgdb.fields import Field
 from pgdb.model import TableSchema
+from pgdb.validation import comparison_problem
 
 from .resolvers import FieldResolver
 
@@ -350,6 +351,8 @@ def parse_filters(
                 f"filter '{name}': unknown operator '{op}' — expected one of {sorted(_ALL_OPS)}.",
                 public=f"Unknown filter operator {quoted(op)}.",
             )
+        if op == "is_null" and not isinstance(value, bool):  # "false" would count as true
+            raise QueryError(f"filter '{name}': 'is_null' requires true or false, got {value!r}.", public=f"Invalid value for filter {quoted(name)}.")
         if op == "range" and (not isinstance(value, (list, tuple)) or len(value) != 2):
             raise QueryError(
                 f"filter '{name}': 'range' requires a 2-element [min, max] list, got {value!r}.",
@@ -404,6 +407,27 @@ def parse_filters(
     return parsed, any_of_branches
 
 
+def _check_value(name: str, op: str, value: Any, sql_type: str) -> None:
+    """Refuses a value the field can't be compared with, by name: PostgreSQL's own error would be a server error, and
+    does not say which filter it was. None is a value only where it can mean "no value": eq, ne, in and not_in."""
+    problem = None
+    if op in _LIKE_OPS or op in _LIKE_WRAP_OPS:
+        if not sql_type.startswith(("VARCHAR", "TEXT")):
+            problem = f"'{op}' needs a text field, this one is {sql_type}"
+        elif not isinstance(value, (str, int, float, Decimal)) or isinstance(value, bool) or "\x00" in str(value):
+            problem = "not a text"
+    elif op != "is_null":
+        for one in value if op in _SET_OPS or op == "range" else (value,):
+            if one is None:
+                problem = None if op in _SET_OPS or op in ("eq", "ne") else f"'{op}' needs a value"
+            else:
+                problem = comparison_problem(one, sql_type)
+            if problem:
+                break
+    if problem:
+        raise QueryError(f"filter '{name}': {problem} (got {repr(value)[:80]}).", public=f"Invalid value for filter {quoted(name)}.")
+
+
 def render_where(
     table: str,
     parsed: ParsedFilters,
@@ -443,7 +467,11 @@ def render_where(
     i = start
     for field, op, value in parsed:
         col = f'"{table}"."{field.name}"'
-        if op in _COMPARISON_OPS:
+        sql_type = _field_sql_type(table, field, ref_columns)
+        _check_value(field.name, op, value, sql_type)
+        if value is None and op in ("eq", "ne"):  # in SQL nothing equals NULL, not even NULL
+            clauses.append(f"{col} IS NULL" if op == "eq" else f"{col} IS NOT NULL")
+        elif op in _COMPARISON_OPS:
             clauses.append(f"{col} {_COMPARISON_OPS[op]} ${i}")
             params.append(value)
             i += 1
@@ -456,10 +484,14 @@ def render_where(
             params.append(_LIKE_WRAP_OPS[op].format(_escape_like(value)))
             i += 1
         elif op in _SET_OPS:
-            cast = _field_sql_type(table, field, ref_columns)
+            # without its length: a cast to VARCHAR(5) cuts a longer value to 5 characters, and finds what it should not
+            cast = sql_type.partition("(")[0]
             fn = "= ANY" if op == "in" else "<> ALL"
-            clauses.append(f"{col} {fn}(${i}::{cast}[])")
-            params.append(list(value))
+            clause = f"{col} {fn}(${i}::{cast}[])"
+            if None in value:
+                clause = f"({clause} OR {col} IS NULL)" if op == "in" else f"({clause} AND {col} IS NOT NULL)"
+            clauses.append(clause)
+            params.append([one for one in value if one is not None])
             i += 1
         elif op == "range":
             lo, hi = value

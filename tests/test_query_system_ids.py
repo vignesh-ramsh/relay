@@ -93,16 +93,17 @@ def test_eq_on_id_is_unchanged(order):
 
 
 def test_plain_field_keeps_its_own_type(order):
-    """The new branch is only for the two sentinel types: an ordinary field still gets its declared type."""
+    """The new branch is only for the two sentinel types: an ordinary field still gets its declared type, without its
+    length (a cast to it would cut a longer value short, and find what was not asked for)."""
     sql, _ = _where(order, {"number": {"in": ["N-1"]}})
-    assert sql == f'"{order.table}"."number" = ANY($1::VARCHAR(20)[])'
+    assert sql == f'"{order.table}"."number" = ANY($1::VARCHAR[])'
 
 
 def test_reference_field_still_uses_the_resolved_column_type(order):
     """A REFERENCE with a target_field stores that field's type, not UUID: relay must keep asking for the real one."""
     ref = {(order.table, "customer"): SimpleNamespace(sql_type="VARCHAR(30)")}
     sql, _ = _where(order, {"customer": {"in": ["C-1"]}}, ref)
-    assert sql == f'"{order.table}"."customer" = ANY($1::VARCHAR(30)[])'
+    assert sql == f'"{order.table}"."customer" = ANY($1::VARCHAR[])'
 
 
 def test_set_operators_still_need_a_list(order):
