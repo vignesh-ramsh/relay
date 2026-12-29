@@ -81,7 +81,7 @@ class TransactionsMixin:
         up to that many seconds (Postgres's lock_timeout, so the limit is
         enforced by the database, not by a Python timer that could leave the
         statement running). Either way a lock that could not be taken is a 409
-        RelayError (code `row_locked`), and a deadlock Postgres broke by
+        RelayError (code `busy`), and a deadlock Postgres broke by
         aborting this write is a 409 too (code `deadlock`): both mean "someone
         else is working on this row, try again".
 

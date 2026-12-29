@@ -148,9 +148,93 @@ async def what_hooks_are_told(check):
         await arc.relay.delete_many("trialline", [given])
         wanted = [(event, "gone", None) for event in ("before_delete", "after_delete", "after_commit")]
         check(f"delete_many, id {name}: hooks get the deleted row", seen == wanted and not await lines(), seen)
+    await a_row_that_is_not_there(check, seen, "with hooks")
+
+
+async def a_row_that_is_not_there(check, seen, where):
+    """Refused as a whole and with nothing said to a hook; a delete has nothing to do."""
+    await fresh({"item": "one"}, {"item": "two"})
+    one, two = [row["id"] for row in await lines()]
+    missing = str(uuid4())
     seen.clear()
-    result = await arc.relay.save_many("trialline", [{"id": str(uuid4()), "item": "x"}])
-    check("an id that is not there: nothing saved, no old row", result["count"] == 0 and seen[0] == ("before_save", None, None), (result, seen))
+    got = [
+        await refused(arc.relay.save_many("trialline", [{"id": one, "item": "x"}, {"id": missing, "item": "x"}, {"item": "new"}])),
+        await refused(arc.relay.save_many("trialline", [{"id": missing, "item": "x"}], lock=True)),
+        await refused(arc.relay.save("trialline", {"id": missing, "item": "x"})),
+        await refused(arc.relay.save("trialline", {"id": missing, "item": "x"}, lock=True)),
+    ]
+    check(f"{where}: saving an id that is not there is a 404, and nothing is saved", (got, await items()) == ([(404, "not_found")] * 4, ["one", "two"]), got)
+    check(f"{where}: no hook hears of it", seen == [], seen)
+    await arc.relay.delete("trialline", missing)
+    await arc.relay.delete_many("trialline", [missing])
+    check(f"{where}: deleting an id that is not there does nothing", (seen, await items()) == ([], ["one", "two"]), seen)
+    seen.clear()
+    await arc.relay.delete_many("trialline", [missing, str(two), two])
+    heard = [event for event, *_ in seen]
+    check(
+        f"{where}: the others are deleted, each once",
+        await items() == ["one"] and heard in ([], ["before_delete", "after_delete", "after_commit"]),
+        (seen, await items()),
+    )
+
+
+async def one_after_another(check):
+    """Rows of one batch about the same row end as if they had been saved one by one."""
+    seen = []
+
+    async def hook(ctx):
+        seen.append((ctx.old and ctx.old["item"], dict(ctx.payload)))
+
+    async def look():
+        return [(row["item"], row["weight"], row["price"]) for row in await lines()]
+
+    arc.relay.add_hook("trialline", "before_save", hook)
+    day = dt.date(2026, 1, 1)
+    batches = {
+        "one id twice, the same field": lambda id: ([{"id": id, "item": "a"}, {"id": id, "item": "b"}], {}),
+        "one id twice, other fields": lambda id: ([{"id": id, "item": "a", "weight": 1.0}, {"id": id, "price": 2}], {}),
+        "one id written two ways": lambda id: ([{"id": id, "item": "a"}, {"id": str(id).upper(), "item": "b"}], {}),
+        "an id, then its match_on": lambda id: ([{"id": id, "item": "a"}, {"day": day, "item": "b"}], {"match_on": ["day"]}),
+        "a match_on, then the id": lambda id: ([{"day": day, "item": "b"}, {"id": id, "item": "a"}], {"match_on": ["day"]}),
+        "a match_on twice": lambda id: ([{"day": day, "item": "a", "weight": 1.0}, {"day": day, "item": "b"}], {"match_on": ["day"]}),
+    }
+    for name, batch in batches.items():
+        await fresh({"day": day, "item": "old"})
+        rows, options = batch((await lines())[0]["id"])
+        for row in rows:
+            await arc.relay.save("trialline", row, **({} if "id" in row else options))
+        wanted = await look()
+        await fresh({"day": day, "item": "old"})
+        rows, options = batch((await lines())[0]["id"])
+        given = [dict(row) for row in rows]
+        seen.clear()
+        result = await arc.relay.save_many("trialline", rows, output=["item"], **options)
+        got = await look()
+        check(f"{name}: as if saved one by one", got == wanted, (got, wanted))
+        check(f"{name}: one row, one hook call", (result["count"], len(result["rows"]), len(seen)) == (1, 1, 1), (result, seen))
+        check(f"{name}: the caller's own rows are left alone", rows == given, rows)
+
+    note = str((await arc.relay.save("trialnote", {"title": "N1"}))["id"])
+    for name, field, first, second in (
+        ("a text", "item", "x", "x"),
+        ("a date, one with a time", "day", MORNING, MORNING.date()),
+        ("a link as id and as text", "note", UUID(note), note.upper()),
+        ("a decimal", "price", 0.1, "0.10"),
+        ("a moment in two zones", "due", MORNING, MORNING.astimezone(dt.timezone(dt.timedelta(hours=5)))),
+    ):
+        await fresh()
+        result = await arc.relay.save_many("trialline", [{field: first, "weight": 1.0}, {field: second, "weight": 2.0}], match_on=[field])
+        got = [row["weight"] for row in await lines()]
+        check(f"two new rows with the same {name}: one is added, the later wins", (result["count"], got) == (1, [2.0]), (result, got))
+    await fresh()
+    twice = [{"item": "x", "weight": 1.0}, {"item": "x", "weight": 2.0}]
+    got = await refused(arc.relay.save_many("trialline", twice, match_on=["item"], allow_update=False))
+    check("the same with allow_update=False: refused", (got, await lines()) == ((409, "not_allowed"), []), got)
+    await arc.relay.save_many("trialline", twice)
+    check("without match_on both are added", len(await lines()) == 2, await lines())
+    await fresh()
+    await arc.relay.save_many("trialline", [{"day": None, "item": "a"}, {"day": None, "item": "b"}], match_on=["day"])
+    check("an empty value is never the same as another", await items() == ["a", "b"], await items())
 
 
 async def decimals(check):
@@ -188,9 +272,11 @@ async def rows_with_different_fields(check):
 
 
 async def main(check):
+    await a_row_that_is_not_there(check, [], "without hooks")
     await values_written_another_way(check)
     await decimals(check)
     await matching(check)
+    await one_after_another(check)
     await what_hooks_are_told(check)
     await rows_with_different_fields(check)
 

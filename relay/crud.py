@@ -35,6 +35,7 @@ the single shared RelayProvider instance everywhere, including
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -69,6 +70,29 @@ def _as_uuid(id: UUID | str) -> UUID:
     """An id as the database returns it: callers may give one as text, in any spelling PostgreSQL's driver takes.
     Only for ids a query has already accepted (anything else would raise ValueError here)."""
     return id if isinstance(id, UUID) else UUID(id)
+
+
+class _NoSuchRow(query.QueryError):
+    """The row to update is not there, found out before any hook ran: so none is told about it."""
+
+
+def _not_found(caller: str, table: str, ids: list, *, given: int = 1, error: type = query.QueryError) -> query.QueryError:
+    """`given` is how many rows the caller asked for."""
+    what = f"id {ids[0]!r}" if len(ids) == 1 else f"{len(ids)} of the given ids, such as {ids[0]!r}"
+    return error(
+        f"{caller}(): no row on '{table}' with {what} — an explicit id always means update; "
+        f"to insert, omit the id (or use match_on).",
+        public="Record not found." if given == 1 else "Some of these records no longer exist. Nothing was changed.",
+        status=404, code="not_found",
+    )
+
+
+def _same_row(id: Any) -> Any:
+    """`id` in the one form that is equal however it was written. One that is no id is left for the database to refuse."""
+    try:
+        return _as_uuid(id)
+    except (ValueError, TypeError, AttributeError):
+        return id
 
 
 class CrudMixin:
@@ -138,10 +162,11 @@ class CrudMixin:
         by: str | None = None,
         new_transaction: bool = False,
         lock_timeout: float | None = None,
-    ) -> dict | None:
+    ) -> dict:
         """`lock_timeout` None = take no row lock (today's behavior). A number
         = lock the row first, waiting at most that many seconds, 0 meaning
-        "fail at once if it is taken" — see TransactionsMixin._lock_row."""
+        "fail at once if it is taken" — see TransactionsMixin._lock_row.
+        A row that is not there is a QueryError 404, and no hook runs."""
         self._psqldb.schema(table)
         ctx = HookContext(table=table, payload=dict(data))
         dry_run = _dry_run.get()
@@ -159,6 +184,8 @@ class CrudMixin:
                         if self._has_hooks(table, PRECOMMIT_EVENTS | POSTCOMMIT_EVENTS):
                             # pgdb.get() already returns a plain dict (or None)
                             ctx.old = await self._psqldb.get(table, id, conn=conn)
+                            if ctx.old is None:
+                                raise _not_found("save", table, [id], error=_NoSuchRow)
                         ctx.doc = _precommit_doc(ctx.old, ctx.payload, is_new=False)
                         await self._run_hooks(table, "validate", ctx)
                         await self._run_hooks(table, "before_save", ctx)
@@ -166,8 +193,12 @@ class CrudMixin:
                         ctx.new = await self._psqldb.update(
                             table, id, ctx.payload, updated_by=by, conn=conn
                         )
+                        if ctx.new is None:
+                            raise _not_found("save", table, [id])
                         ctx.doc = _postwrite_doc(ctx.new, ctx.doc.old, is_new=False)
                         await self._run_hooks(table, "after_save", ctx)
+                except _NoSuchRow:
+                    raise
                 except Exception as exc:
                     ctx.conn = None
                     ctx.error = exc
@@ -249,6 +280,17 @@ class CrudMixin:
         columns = self._psqldb.schema(table).columns_by_name
         refs = self._psqldb.ref_columns()
         return tuple(query.as_stored(row[f], query._field_sql_type(table, columns[f], refs)) for f in match_on)
+
+    def _batch_key(self, table: str, match_on: list[str], key: tuple) -> tuple:
+        """A _match_key that is equal for two rows of one batch whenever their values are the same once stored: a link
+        given as an id or as its text, a date given as a date or with a time."""
+        columns = self._psqldb.schema(table).columns_by_name
+        refs = self._psqldb.ref_columns()
+        types = [query._field_sql_type(table, columns[f], refs) for f in match_on]
+        return tuple(
+            _same_row(value) if kind == "UUID" else value.date() if kind == "DATE" and isinstance(value, datetime) else value
+            for value, kind in zip(key, types)
+        )
 
     async def _resolve_match_on(
         self,
@@ -344,7 +386,7 @@ class CrudMixin:
         `lock_timeout` seconds, default the `relay_lock_timeout_seconds`
         setting (5). `lock_timeout=0` means do not wait at all: if the row is
         taken the call fails at once. Running out of time, or being refused,
-        raises RelayError(status=409, code="row_locked"); a deadlock Postgres
+        raises RelayError(status=409, code="busy"); a deadlock Postgres
         resolved against this write is a 409 with code "deadlock". Both mean
         nothing was written and the caller may simply try again.
 
@@ -457,12 +499,6 @@ class CrudMixin:
                     new_transaction=new_transaction,
                     lock_timeout=row_lock_timeout,
                 )
-                if updated is None:
-                    raise query.QueryError(
-                        f"save(): no row on '{table}' with id {data['id']!r} — an explicit id "
-                        f"always means update; to insert, omit the id (or use match_on).",
-                        public="Record not found.", status=404, code="not_found",
-                    )
                 return self._pick(updated, output)
 
             if match_on:
@@ -533,9 +569,9 @@ class CrudMixin:
         that is changing the same row — it waits (up to lock_timeout seconds,
         default the relay_lock_timeout_seconds setting) and its hooks' ctx.old
         is the row as that save left it; running out of time is a 409
-        `row_locked` and nothing is deleted. If that other writer deleted the
-        row meanwhile there is nothing left to lock, and this call behaves
-        exactly as an unlocked delete of a missing row always did.
+        `busy` and nothing is deleted. If that other writer deleted the
+        row meanwhile there is nothing left to lock, and this call does what
+        deleting a missing row always does: nothing, without running a hook.
 
         skip_hooks/skip_<event> — see save()'s own docstring for the
         full reasoning; same scoped-to-this-call, opt-in-only semantics,
@@ -570,6 +606,8 @@ class CrudMixin:
                             if self._has_hooks(table, PRECOMMIT_EVENTS | POSTCOMMIT_EVENTS):
                                 # pgdb.get() already returns a plain dict (or None)
                                 ctx.old = await self._psqldb.get(table, id, conn=conn)
+                                if ctx.old is None:
+                                    return  # nothing to delete, so nothing for a hook to hear about
                             ctx.doc = _delete_doc(ctx.old)
                             await self._run_hooks(table, "before_delete", ctx)
                             await self._psqldb.soft_delete(table, id, deleted_by=by, conn=conn)
@@ -619,6 +657,14 @@ class CrudMixin:
         rows first, then updated ones, so NOT in the order given (`output=[]`
         is ids only). Put a business key in `output` to tell rows apart.
 
+        The result is the same as saving the rows one after another. So when
+        several of them are about ONE row (the same id, or the same match_on
+        values) they are written as one: a later row's fields win, its hooks
+        run once and it counts once. (With allow_update=False a second new
+        row with the same match_on values is refused: it would change the
+        first.) An `id` that no row has is a 404, as in save(): nothing is
+        saved and no hook runs.
+
         Per row: `id` present -> update that row directly. No id,
         `match_on` given -> matched against existing rows on those
         field(s) — unlike save(), ALL matches get updated (an intentional
@@ -648,7 +694,7 @@ class CrudMixin:
         hook runs and before the old rows are read, and kept until the batch
         commits or rolls back. One wait limit covers the whole lock step, not
         each row. If any row can't be had in time the WHOLE batch fails with
-        a 409 `row_locked` and nothing is written — the same all-or-nothing
+        a 409 `busy` and nothing is written — the same all-or-nothing
         contract as everything else here. Rows the batch inserts have nothing
         to lock. The match_on lookup itself still runs before the lock, so a
         row another writer changed in between the lookup and the lock is
@@ -700,23 +746,25 @@ class CrudMixin:
                 async with self._write_transaction(new_transaction=new_transaction) as conn:
                     try:
                         async with self._transaction_or_dry_run(conn, dry_run):
-                            resolved: list[tuple[str, UUID | None, dict]] = []
-                            pending_match: list[dict] = []
-                            for row in rows:
+                            # By place in `rows`: a row's fan-out shares its place.
+                            placed: list[tuple[int, str, UUID | None, dict]] = []
+                            pending_match: list[tuple[int, dict]] = []
+                            for place, row in enumerate(rows):
                                 row_id = row.get("id")
                                 if row_id is not None:
-                                    resolved.append(
+                                    placed.append(
                                         (
+                                            place,
                                             "update",
                                             row_id,
                                             {k: v for k, v in row.items() if k != "id"},
                                         )
                                     )
                                 elif match_on:
-                                    pending_match.append(row)
+                                    pending_match.append((place, row))
                                 else:
-                                    resolved.append(
-                                        ("insert", None, {k: v for k, v in row.items() if k != "id"})
+                                    placed.append(
+                                        (place, "insert", None, {k: v for k, v in row.items() if k != "id"})
                                     )
 
                             if pending_match:
@@ -727,7 +775,7 @@ class CrudMixin:
                                 # another way than the stored one (an id given as
                                 # text, a date and time for a DATE column), and
                                 # the row was then inserted a second time.
-                                keys = [self._match_key(table, match_on, row) for row in pending_match]
+                                keys = [self._match_key(table, match_on, row) for _place, row in pending_match]
                                 distinct_keys = list(dict.fromkeys(keys))
                                 sql, params = query.build_match(
                                     table,
@@ -742,7 +790,8 @@ class CrudMixin:
                                 for found in await conn.fetch(sql, *params):
                                     ids_by_key.setdefault(distinct_keys[found["n"] - 1], []).append(found["id"])
 
-                                for key, row in zip(keys, pending_match):
+                                to_add: dict[tuple, dict] = {}  # the new row each key makes
+                                for key, (place, row) in zip(keys, pending_match):
                                     matched = ids_by_key.get(key, [])
                                     if limit is not None and len(matched) > limit:
                                         raise query.QueryError(
@@ -753,15 +802,33 @@ class CrudMixin:
                                     if matched:
                                         data = {k: v for k, v in row.items() if k not in match_on}
                                         for matched_id in matched:
-                                            resolved.append(("update", matched_id, data))
-                                    else:
-                                        resolved.append(
-                                            (
-                                                "insert",
-                                                None,
-                                                {k: v for k, v in row.items() if k != "id"},
+                                            placed.append((place, "update", matched_id, data))
+                                        continue
+                                    data = {k: v for k, v in row.items() if k != "id"}
+                                    same = None if None in key else self._batch_key(table, match_on, key)
+                                    if same is not None and same in to_add:
+                                        if not allow_update:
+                                            raise query.QueryError(
+                                                f"save_many(): two rows have match_on {dict(zip(match_on, key))} on "
+                                                f"'{table}', but allow_update=False — the second would update the first.",
+                                                public="This record can't be updated.", status=409, code="not_allowed",
                                             )
-                                        )
+                                        to_add[same].update((k, v) for k, v in data.items() if k not in match_on)
+                                        continue
+                                    if same is not None:
+                                        to_add[same] = data
+                                    placed.append((place, "insert", None, data))
+
+                            placed.sort(key=lambda entry: entry[0])
+                            resolved: list[tuple[str, UUID | None, dict]] = []
+                            to_change: dict[Any, dict] = {}  # what each row to update gets
+                            for _place, kind, row_id, data in placed:
+                                if kind == "update":
+                                    if (same_row := _same_row(row_id)) in to_change:
+                                        to_change[same_row].update(data)
+                                        continue
+                                    data = to_change[same_row] = dict(data)
+                                resolved.append((kind, row_id, data))
 
                             # Checked here — every row's insert-or-update
                             # kind is now known, and nothing below this
@@ -812,8 +879,11 @@ class CrudMixin:
                                 )
                                 # pgdb.get_many() already returns plain dicts
                                 old_by_id = {r["id"]: r for r in old_rows}
+                                gone = [rid for rid, _data in update_targets if _as_uuid(rid) not in old_by_id]
+                                if gone:
+                                    raise _not_found("save_many", table, gone, given=len(rows), error=_NoSuchRow)
                                 for ctx, (rid, _data) in zip(update_ctxs, update_targets):
-                                    ctx.old = old_by_id.get(_as_uuid(rid))
+                                    ctx.old = old_by_id[_as_uuid(rid)]
                             for ctx in update_ctxs:
                                 ctx.doc = _precommit_doc(ctx.old, ctx.payload, is_new=False)
 
@@ -846,12 +916,17 @@ class CrudMixin:
                                 )
                                 # pgdb.update_many() already returns plain dicts
                                 results_by_id = {r["id"]: r for r in results}
+                                gone = [rid for rid, _d in update_targets if _as_uuid(rid) not in results_by_id]
+                                if gone:
+                                    raise _not_found("save_many", table, gone, given=len(rows))
                                 for (rid, _d), c in zip(update_targets, update_ctxs):
-                                    c.new = results_by_id.get(_as_uuid(rid))
+                                    c.new = results_by_id[_as_uuid(rid)]
                                     c.doc = _postwrite_doc(c.new, c.doc.old, is_new=False)
 
                             for ctx in all_ctxs:
                                 await self._run_hooks(table, "after_save", ctx)
+                    except _NoSuchRow:
+                        raise
                     except Exception as exc:
                         for ctx in [*insert_ctxs, *update_ctxs]:
                             ctx.conn = None
@@ -886,7 +961,8 @@ class CrudMixin:
         any hook runs and before the old rows are read, and kept until the
         batch commits or rolls back. One wait limit covers the whole lock step.
         If any row can't be had in time the WHOLE batch fails with a 409
-        `row_locked` and nothing is deleted. An id with no row locks nothing.
+        `busy` and nothing is deleted. An id with no row locks nothing,
+        and no hook runs for it.
 
         skip_hooks/skip_<event> — see save()'s own docstring; applies
         uniformly across the whole batch, same as save_many()."""
@@ -905,7 +981,7 @@ class CrudMixin:
             if not ids:
                 return
             need_old = self._has_hooks(table, PRECOMMIT_EVENTS | POSTCOMMIT_EVENTS)
-            ctxs = [HookContext(table=table) for _ in ids]
+            ctxs: list[HookContext] = []  # one per row a hook hears about
             dry_run = _dry_run.get()
             async with self._postcommit_scope(
                 new_transaction=new_transaction, dry_run=dry_run
@@ -920,8 +996,9 @@ class CrudMixin:
                                 old_rows = await self._psqldb.get_many(table, ids, conn=conn)
                                 # pgdb.get_many() already returns plain dicts
                                 old_by_id = {r["id"]: r for r in old_rows}
-                                for ctx, row_id in zip(ctxs, ids):
-                                    ctx.old = old_by_id.get(_as_uuid(row_id))
+                                for row_id in dict.fromkeys(_as_uuid(row_id) for row_id in ids):
+                                    if row_id in old_by_id:
+                                        ctxs.append(HookContext(table=table, old=old_by_id[row_id]))
                             for ctx in ctxs:
                                 ctx.doc = _delete_doc(ctx.old)
                             for ctx in ctxs:

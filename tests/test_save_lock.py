@@ -399,7 +399,7 @@ def test_save_many_lock():
 
             # a row asked for twice is still one lock
             out = await relay.save_many("t_doc", [{"id": a, "title": "p"}, {"id": a, "title": "q"}], lock=True)
-            assert out["count"] == 2
+            assert out["count"] == 1  # and one row, written once
         finally:
             await _release_all()
             async with pool.acquire() as conn:

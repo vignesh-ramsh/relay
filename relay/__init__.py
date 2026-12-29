@@ -434,6 +434,25 @@ class RelayProvider(
             self._reap_task = None
 
 
+def _list_limit_check(settings: Any, key: str):
+    """The `check` of the two list limits: each is one row or more, and the usual one is no more than the highest one
+    as they are saved now, or ARC would not start again."""
+    keys = (RELAY_LIST_DEFAULT_LIMIT_KEY, RELAY_LIST_MAX_LIMIT_KEY)
+    one_or_more = arc.settings.at_least(1)
+
+    def check(text: str) -> None:
+        one_or_more(text)
+        try:
+            usual, highest = (int(text) if name == key else settings.get(name) for name in keys)
+        except (ValueError, arc.settings.SettingsError):
+            return  # no number: the type check says so. The other one unreadable: this one is not the mistake.
+        if usual > highest:
+            other = keys[key == keys[0]]
+            raise ValueError(f"{keys[0]} would be {usual} and {keys[1]} {highest}: it can't be the higher one. Change {other} first")
+
+    return check
+
+
 def register(kernel: Any) -> None:
     # The one knob governing _job_log retention (_maintenance.prune_job_log)
     # — declared here so it's discoverable via arc.settings.list_all() and
@@ -482,6 +501,7 @@ def register(kernel: Any) -> None:
         doc="How many rows a list read returns when the caller does not ask for a number (default 20). A caller "
         "can pass `limit=None` to read without a limit.",
         applies="restart",
+        check=_list_limit_check(kernel.settings, RELAY_LIST_DEFAULT_LIMIT_KEY),
     )
     kernel.settings.declare(
         RELAY_LIST_MAX_LIMIT_KEY,
@@ -490,6 +510,7 @@ def register(kernel: Any) -> None:
         doc="The biggest number of rows any list read may ask for (default 1000). Asking for more is refused with "
         "a clear error, never silently cut short.",
         applies="restart",
+        check=_list_limit_check(kernel.settings, RELAY_LIST_MAX_LIMIT_KEY),
     )
     list_default_limit = kernel.settings.get(RELAY_LIST_DEFAULT_LIMIT_KEY)
     list_max_limit = kernel.settings.get(RELAY_LIST_MAX_LIMIT_KEY)
@@ -512,6 +533,7 @@ def register(kernel: Any) -> None:
         "before giving up with a 'row is locked' error (default 5). 0 means do not wait at all. A caller can pass "
         "its own `lock_timeout` for one save.",
         applies="restart",
+        check=arc.settings.at_least(0, "0 means do not wait"),
     )
     lock_timeout = kernel.settings.get(RELAY_LOCK_TIMEOUT_KEY)
     if lock_timeout < 0:

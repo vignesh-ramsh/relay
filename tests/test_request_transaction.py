@@ -121,6 +121,57 @@ def test_all_of_a_call_or_none_of_it(monkeypatch):
 
 
 @needs_pg
+@needs_pg
+def test_every_kind_of_statement_is_undone_with_the_call(monkeypatch):
+    """Each of them is the FIRST statement of its call, so nothing before it has opened the transaction."""
+    statements = {
+        "TRUNCATE": "TRUNCATE t_req",
+        "CREATE": "CREATE TABLE t_req_made (id int)",
+        "SELECT INTO": "SELECT * INTO t_req_made FROM t_req",
+        "ALTER": "ALTER TABLE t_req ADD COLUMN extra int",
+        "DO": "DO $$ BEGIN DELETE FROM t_req; END $$",
+        "CALL": "CALL t_req_empty()",
+        "EXPLAIN ANALYZE": "EXPLAIN ANALYZE DELETE FROM t_req",
+    }
+
+    async def run():
+        async with _relay(monkeypatch) as (relay, pool):
+            await pool.execute("DROP TABLE IF EXISTS t_req_made")
+            await pool.execute("CREATE OR REPLACE PROCEDURE t_req_empty() LANGUAGE sql AS 'DELETE FROM t_req'")
+            await relay.save("t_req", {"name": "kept"})
+            for name, statement in statements.items():
+                await pool.expire_connections()  # one that prepared a statement for a changed table refuses to run it
+                with pytest.raises(ValueError):
+                    async with relay._request_transaction():
+                        await relay.sql(statement)
+                        await relay.save("t_req", {"name": "undone"})
+                        raise ValueError
+                assert await _names(pool) == ["kept"], name
+                assert await pool.fetchval("SELECT to_regclass('t_req_made')") is None, name
+                columns = "SELECT count(*) FROM information_schema.columns WHERE table_name = 't_req'"
+                assert await pool.fetchval(columns) == 3, name
+            async with relay._request_transaction():  # and saved with a call that ends well
+                await relay.sql("TRUNCATE t_req")
+            assert await _names(pool) == []
+
+    asyncio.run(run())
+
+
+@needs_pg
+def test_a_statement_that_needs_no_transaction_can_still_run(monkeypatch):
+    async def run():
+        async with _relay(monkeypatch) as (relay, _pool):
+            async with relay._request_transaction():
+                await relay.save("t_req", {"name": "a"})
+                with pytest.raises(Exception, match="VACUUM cannot run inside a transaction block"):
+                    await relay.sql("VACUUM pg_class")
+                await relay.sql("VACUUM pg_class", new_transaction=True)
+            assert await relay.names() == ["a"]
+            await relay.sql("VACUUM pg_class")  # outside a call there is no transaction to be part of
+
+    asyncio.run(run())
+
+
 def test_a_job_is_saved_by_the_transaction_that_queued_it(monkeypatch):
     async def run():
         async with _relay(monkeypatch) as (relay, pool):
@@ -323,6 +374,25 @@ def test_a_streams_work_is_one_transaction(monkeypatch):
         ("SELECT id FROM t WHERE a = 1\n ORDER BY id FOR UPDATE", True),
         ("select id from t for no key update skip locked", True),
         ("SELECT 'waiting for updates' FROM t", False),
+        ("(SELECT 1) UNION (SELECT 2)", False),
+        ("/* a */ -- b\nVALUES (1)", False),
+        ("SHOW lock_timeout", False),
+        ("TABLE t", False),
+        ("EXPLAIN SELECT 1", False),
+        ("EXPLAIN (ANALYZE) DELETE FROM t", True),
+        ("SELECT * INTO copy FROM t", True),
+        ("SELECT id FROM t FOR SHARE", True),
+        ("SELECT id FROM t FOR KEY SHARE", True),
+        ("SELECT pg_advisory_xact_lock(1)", True),
+        ("SELECT pg_try_advisory_xact_lock_shared(1)", True),
+        ("TRUNCATE t", True),
+        ("CALL close_the_month()", True),
+        ("CREATE TABLE copy (id int)", True),
+        ("ALTER TABLE t ADD note text", True),
+        ("REFRESH MATERIALIZED VIEW totals", True),
+        ("DO $$ BEGIN DELETE FROM t; END $$", True),
+        ("LOCK TABLE t", True),
+        ("COPY t FROM STDIN", True),
     ],
 )
 def test_which_raw_sql_counts_as_a_write(statement, writes):
