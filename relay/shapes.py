@@ -9,8 +9,26 @@ module access both keep working unchanged.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
+
+
+class RetryLater(Exception):
+    """A job raises it when the work can't be done now but may well be later: a mail server that does not answer.
+
+        raise arc.relay.RetryLater("the mail server does not answer", after=[60, 300, 900])
+
+    `after` is how many seconds to wait before each further try. What the run saved is undone, the job waits in the
+    database (no worker is kept busy meanwhile, and a restart does not lose it) and then runs again from its start.
+    When there is no pause left, the job has failed, with this message.
+
+    Only for a job that is recorded with what is needed to run it again. A run the scheduler started, or a function
+    no other process can find, fails at once."""
+
+    def __init__(self, message: str, *, after: Sequence[float]) -> None:
+        super().__init__(message)
+        self.retry_after = tuple(float(seconds) for seconds in after)  # lineup reads it, without importing relay
 
 
 class RelayError(Exception):

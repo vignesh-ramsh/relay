@@ -147,10 +147,10 @@ class CrudMixin:
                 except Exception as exc:
                     ctx.conn = None
                     ctx.error = exc
-                    deferred.append((table, ctx, False))
+                    self._defer(deferred, table, ctx, False)
                     raise
                 ctx.conn = None
-            deferred.append((table, ctx, True))
+            self._defer(deferred, table, ctx, True)
         return ctx.new
 
     async def _update(
@@ -202,10 +202,10 @@ class CrudMixin:
                 except Exception as exc:
                     ctx.conn = None
                     ctx.error = exc
-                    deferred.append((table, ctx, False))
+                    self._defer(deferred, table, ctx, False)
                     raise
                 ctx.conn = None
-            deferred.append((table, ctx, True))
+            self._defer(deferred, table, ctx, True)
         return ctx.new
 
     def _match_on_is_constraint_backed(self, table: str, match_on: list[str]) -> bool:
@@ -615,10 +615,10 @@ class CrudMixin:
                     except Exception as exc:
                         ctx.conn = None
                         ctx.error = exc
-                        deferred.append((table, ctx, False))
+                        self._defer(deferred, table, ctx, False)
                         raise
                     ctx.conn = None
-                deferred.append((table, ctx, True))
+                self._defer(deferred, table, ctx, True)
         finally:
             _skip_hook_events.reset(token)
 
@@ -931,12 +931,12 @@ class CrudMixin:
                         for ctx in [*insert_ctxs, *update_ctxs]:
                             ctx.conn = None
                             ctx.error = exc
-                            deferred.append((table, ctx, False))
+                            self._defer(deferred, table, ctx, False)
                         raise
                     for ctx in [*insert_ctxs, *update_ctxs]:
                         ctx.conn = None
                 for ctx in [*insert_ctxs, *update_ctxs]:
-                    deferred.append((table, ctx, True))
+                    self._defer(deferred, table, ctx, True)
             return self._batch_result([ctx.new for ctx in [*insert_ctxs, *update_ctxs]], output)
         finally:
             _skip_hook_events.reset(token)
@@ -1013,11 +1013,11 @@ class CrudMixin:
                         for ctx in ctxs:
                             ctx.conn = None
                             ctx.error = exc
-                            deferred.append((table, ctx, False))
+                            self._defer(deferred, table, ctx, False)
                         raise
                     for ctx in ctxs:
                         ctx.conn = None
                 for ctx in ctxs:
-                    deferred.append((table, ctx, True))
+                    self._defer(deferred, table, ctx, True)
         finally:
             _skip_hook_events.reset(token)

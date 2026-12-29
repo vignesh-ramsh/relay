@@ -46,7 +46,7 @@ from .ambient import (
     _request_scope,
     _write_frame,
 )
-from .shapes import CallContext
+from .shapes import CallContext, RetryLater
 
 # How long a claim on a _job_log row is honored before another poller (this
 # process's own reaper, or another process's) treats it as abandoned and
@@ -80,6 +80,33 @@ _LEASE_RENEW_INTERVAL_SECONDS = _JOB_LEASE_SECONDS / 3
 # Failure-Mode Audits", items 15/19 — see this method's own docstring below
 # for the reasoning).
 _REAP_INTERVAL_SECONDS = 15
+# A job whose process died this many times before it finished is not started again:
+# it may be the job itself that brings the process down.
+_MAX_CUT_OFF = 3
+GIVEN_UP = f"Given up after {_MAX_CUT_OFF} tries: each time the process died before the job finished."
+
+# What becomes of a job whose process died, as the SET part of an UPDATE of "_job_log": back in the queue, ready at
+# once (a lease that has ended), or failed after too many. $1 is GIVEN_UP. How often is counted in the payload.
+_CUT_OFF_COUNT = "COALESCE((payload->>'cut_off')::int, 0) + 1"
+_PUT_BACK = (
+    f"status = CASE WHEN {_CUT_OFF_COUNT} >= {_MAX_CUT_OFF} THEN 'failed' ELSE 'Queued' END, "
+    f"error = CASE WHEN {_CUT_OFF_COUNT} >= {_MAX_CUT_OFF} THEN $1 END, "
+    f"finished_at = CASE WHEN {_CUT_OFF_COUNT} >= {_MAX_CUT_OFF} THEN now() END, "
+    "lease_expires_at = now(), claim_token = NULL, "
+    f"payload = jsonb_set(payload, '{{cut_off}}', to_jsonb({_CUT_OFF_COUNT}))"
+)
+# A job that is cut off because its process is told to stop goes back too, but that is not the job's fault: not counted.
+_HAND_BACK = "status = 'Queued', error = NULL, lease_expires_at = now(), claim_token = NULL"
+# RetryLater: back in the queue, but not to be taken before the next of its pauses ($2) is over. No row when they are
+# used up. How many were used is counted in the payload.
+_RETRIES = "COALESCE((payload->>'retries')::int, 0)"
+_RETRY_LATER = (
+    "UPDATE \"_job_log\" SET status = 'Queued', error = $1, claim_token = NULL, "
+    f"lease_expires_at = now() + make_interval(secs => ($2::float8[])[{_RETRIES} + 1]), "
+    f"payload = jsonb_set(payload, '{{retries}}', to_jsonb({_RETRIES} + 1)) "
+    f"WHERE id = $3 AND claim_token = $4 AND payload IS NOT NULL AND {_RETRIES} < cardinality($2::float8[]) "
+    "RETURNING lease_expires_at"
+)
 
 
 class _EnqueuedTask(asyncio.Task):
@@ -885,7 +912,7 @@ class BackgroundJobsMixin:
         heartbeat = self._track_task(
             asyncio.create_task(self._heartbeat_job_lease(row_id, claim_token))
         )
-        status, error = "success", None
+        result, ended_by = None, None
         try:
             if not self._dispatch_module_allowed(module_path):
                 raise PermissionError(
@@ -897,46 +924,68 @@ class BackgroundJobsMixin:
             target: Any = module
             for part in qualname.split("."):
                 target = getattr(target, part)
-            return await self._run_with_job_deadline(lambda: target(*args, **kwargs), target)
-        except asyncio.CancelledError:
-            # Not an Exception: without this the row would say "success" for a job that was rolled back.
-            status, error = "cancelled", "job was cancelled (process shutdown)"
-            raise
-        except Exception as exc:
-            status, error = "failed", f"{type(exc).__name__}: {exc}"
-            raise
-        finally:
-            heartbeat.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat
-            finished_at = arc.tz.utcnow()
-            try:
-                async with arc.pgdb.acquire() as conn:
-                    updated = await conn.fetchval(
-                        'UPDATE "_job_log" SET status=$1, error=$2, finished_at=$3, '
-                        "duration_ms=$4 WHERE id=$5 AND claim_token=$6 RETURNING id",
-                        status,
-                        error,
-                        finished_at,
-                        int((finished_at - started_at).total_seconds() * 1000),
-                        row_id,
-                        claim_token,
-                    )
-                if updated is None:
-                    self.log(
-                        f"job {row_id} finished ({status}) but its claim was already "
-                        f"reclaimed by another poller — not overwriting that poller's "
-                        f"own result",
-                        level="warning",
-                    )
-            except Exception as log_exc:  # noqa: BLE001 - must not mask the job's own outcome
-                self.log(f"failed to write finished _job_log row {row_id}: {log_exc}", level="error")
+            result = await self._run_with_job_deadline(lambda: target(*args, **kwargs), target)
+        except BaseException as exc:  # noqa: BLE001 - raised again below, once the row says how it ended
+            ended_by = exc
+        heartbeat.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat
+        try:
+            if await self._record_job_end(row_id, claim_token, started_at, ended_by):
+                return None  # it runs again later; nothing has failed yet
+        except Exception as log_exc:  # noqa: BLE001 - the log must never hide how the job itself ended
+            self.log(f"failed to write finished _job_log row for {qualname}: {log_exc}", level="error")
+        if ended_by is not None:
+            raise ended_by
+        return result
+
+    async def _record_job_end(
+        self, row_id: Any, claim_token: str, started_at: Any, ended_by: BaseException | None
+    ) -> bool:
+        """Writes to the job's row how this run of it ended. True when the job asked to run again later and will."""
+        async with arc.pgdb.acquire() as conn:
+            if isinstance(ended_by, RetryLater):
+                again_at = await conn.fetchval(_RETRY_LATER, str(ended_by), list(ended_by.retry_after), row_id, claim_token)
+                if again_at is not None:
+                    self.log(f"job {row_id} runs again at {again_at:%H:%M:%S} UTC: {ended_by}", level="warning")
+                    return True
+            if isinstance(ended_by, asyncio.CancelledError) and self._closing:
+                # This process is stopping: another one runs the job, or this one once it is back.
+                updated = await conn.fetchval(
+                    f'UPDATE "_job_log" SET {_HAND_BACK} WHERE id = $1 AND claim_token = $2 RETURNING id', row_id, claim_token
+                )
+            else:
+                status, error = "success", None
+                if isinstance(ended_by, asyncio.CancelledError):
+                    status, error = "cancelled", "job was cancelled"
+                elif ended_by is not None:
+                    status, error = "failed", f"{type(ended_by).__name__}: {ended_by}"
+                finished_at = arc.tz.utcnow()
+                updated = await conn.fetchval(
+                    'UPDATE "_job_log" SET status=$1, error=$2, finished_at=$3, '
+                    "duration_ms=$4 WHERE id=$5 AND claim_token=$6 RETURNING id",
+                    status,
+                    error,
+                    finished_at,
+                    int((finished_at - started_at).total_seconds() * 1000),
+                    row_id,
+                    claim_token,
+                )
+        if updated is None:
+            self.log(
+                f"job {row_id} ended but its claim was already taken over by "
+                f"another poller — not overwriting that poller's own result",
+                level="warning",
+            )
+        return False
 
     async def _reap_stale_jobs(self, limit: int | None = None) -> int:
         """Claims relay-fallback jobs (`executor='relay'`) abandoned by a
         dead process — either stuck 'Queued' because the enqueuing process
-        crashed before its own self-claim ever ran, or stuck 'Running'
-        because the process running it crashed mid-job (a heartbeat means
+        crashed before its own self-claim ever ran, waiting there after a
+        RetryLater pause or a shutdown that cut it off, or stuck 'Running'
+        because the process running it crashed mid-job (that one is put back
+        first, or given up after _MAX_CUT_OFF times; a heartbeat means
         "still Running" no longer ALSO means "merely slow" — see
         _heartbeat_job_lease's own docstring; a lapsed lease past this
         point really does mean nobody is renewing it). `FOR UPDATE SKIP
@@ -974,13 +1023,20 @@ class BackgroundJobsMixin:
         lease_until = arc.tz.add(seconds=_JOB_LEASE_SECONDS, base=started_at)
         claim_token = uuid.uuid4().hex
         async with arc.pgdb.acquire() as conn:
+            given_up = await conn.fetch(
+                f'WITH ended AS (UPDATE "_job_log" SET {_PUT_BACK} WHERE id IN (SELECT id FROM "_job_log" '
+                "WHERE executor = 'relay' AND payload IS NOT NULL AND status = 'Running' "
+                "AND (lease_expires_at IS NULL OR lease_expires_at < now()) FOR UPDATE SKIP LOCKED) "
+                "RETURNING id, task_name, status) SELECT * FROM ended WHERE status = 'failed'",
+                GIVEN_UP,
+            )
             claimed = await conn.fetch(
                 'UPDATE "_job_log" SET status=$1, claimed_by=$2, lease_expires_at=$3, '
-                "started_at=COALESCE(started_at, $4), claim_token=$5 "
+                "started_at=$4, claim_token=$5, error=NULL "
                 "WHERE id IN ("
                 '  SELECT id FROM "_job_log" '
                 "  WHERE executor=$6 AND payload IS NOT NULL "
-                "    AND status IN ('Queued', 'Running') "
+                "    AND status = 'Queued' "
                 "    AND (lease_expires_at IS NULL OR lease_expires_at < now()) "
                 "  ORDER BY queued_at NULLS FIRST "
                 "  LIMIT $7 "
@@ -995,6 +1051,9 @@ class BackgroundJobsMixin:
                 limit,
             )
 
+        for row in given_up:
+            self.log(f"job {row['id']} ({row['task_name']}) failed: {GIVEN_UP}", level="error")
+
         async def _run_and_log(row: Any) -> None:
             # Re-run as whoever queued it: what the job writes is recorded as that person (or CLI user), not as
             # nobody. Each row runs in its own task, so this binding stays with that one job.
@@ -1006,5 +1065,6 @@ class BackgroundJobsMixin:
             except Exception as exc:  # noqa: BLE001 - already recorded on the row; keep reaping
                 self.log(f"reaped job {row['id']} failed: {exc}", level="error")
 
-        await asyncio.gather(*(_run_and_log(row) for row in claimed))
+        # return_exceptions: when the pass is cancelled, it ends only once every job has recorded that
+        await asyncio.gather(*(_run_and_log(row) for row in claimed), return_exceptions=True)
         return len(claimed)

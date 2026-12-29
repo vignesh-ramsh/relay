@@ -89,6 +89,7 @@ from .shapes import (
     HookContext,
     HookFn,
     RelayError,
+    RetryLater,
     WhitelistedFunction,
 )
 from .shapes import HookEvent as HookEvent
@@ -129,6 +130,10 @@ _LOG_LEVELS = {
 }
 
 
+# How long close() waits for the jobs this process runs. `arc run` kills a web server 10 s after telling it to stop.
+_STOP_GRACE_SECONDS = 5.0
+
+
 class RelayProvider(
     CacheLockMixin,
     BackgroundJobsMixin,
@@ -145,6 +150,8 @@ class RelayProvider(
     # rules out. Same reasoning for HookContext/Doc, for type-hinting a
     # hook's `ctx`/`ctx.doc` without that import either.
     RelayError = RelayError
+    # The same for a job: `raise arc.relay.RetryLater(...)`.
+    RetryLater = RetryLater
     HookContext = HookContext
     WhitelistedFunction = WhitelistedFunction
     Doc = Doc
@@ -204,6 +211,7 @@ class RelayProvider(
         # started/stopped by open()/close() below.
         self._worker_id = f"relay-{uuid.uuid4().hex[:12]}"
         self._reap_task: asyncio.Task | None = None
+        self._closing = False  # a job cancelled now was cut off by the shutdown, not by whoever queued it
 
     # Hook registration/dispatch (register_hooks, add_hook, _decorator_for,
     # the 7 event properties, _has_hooks, _run_hooks, _run_hooks_resolved)
@@ -423,15 +431,25 @@ class RelayProvider(
     # process in the first place.
     # ------------------------------------------------------------------ #
     async def open(self) -> None:
+        self._closing = False
         if self._reap_task is None:
             self._reap_task = asyncio.create_task(self._reap_loop())
 
     async def close(self) -> None:
+        self._closing = True
         if self._reap_task is not None:
             self._reap_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._reap_task
             self._reap_task = None
+        # The jobs this process runs (without lineup) may finish; what takes longer goes back in the queue.
+        if self._job_tasks:
+            await asyncio.wait(set(self._job_tasks), timeout=_STOP_GRACE_SECONDS)
+        late = set(self._job_tasks)
+        for job in late:
+            job.cancel()
+        if late:
+            await asyncio.wait(late, timeout=2)
 
 
 def _list_limit_check(settings: Any, key: str):

@@ -4,8 +4,10 @@ import asyncio
 from uuid import uuid4
 
 import arc
+import relay
 from arc.testing import job_statuses, orders, run_checks, until
 from relay import background_jobs
+from trial import jobs
 from trial.jobs import add, child, queues_a_job, queues_a_job_then_fails, second_fails, slow, two
 
 
@@ -46,7 +48,7 @@ async def queued(check):
     check("a job that fails: nothing saved, the error recorded", got == ([], "failed", True, True), got)
 
     await arc.relay.run_in_transaction(lambda: queues_a_job("J3"))
-    got = await until(lambda: job_statuses("J3"), lambda jobs: jobs == {"child": "success"})
+    got = await until(lambda: job_statuses("J3"), lambda found: found == {"child": "success"})
     check("a job queued by a run starts after it", (await orders("J3"), got) == (["a", "c"], {"child": "success"}), got)
     try:
         await arc.relay.run_in_transaction(lambda: queues_a_job_then_fails("J4"))
@@ -134,12 +136,38 @@ async def claims(check):
     check("five claim one job: one gets it", sum(claim is not None for claim in won) == 1, won)
 
     task = arc.relay.enqueue(slow, "L2")
-    await until(lambda: job_statuses("L2"), lambda jobs: jobs == {"slow": "Running"})
+    await until(lambda: job_statuses("L2"), lambda found: found == {"slow": "Running"})
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
     got = await orders("L2"), await job_statuses("L2")
-    check("a job cut off by a shutdown: nothing saved, recorded as cancelled", got == ([], {"slow": "cancelled"}), got)
+    check("a job that is cancelled: nothing saved, recorded as cancelled", got == ([], {"slow": "cancelled"}), got)
 
+    relay._STOP_GRACE_SECONDS = 0.2
+    arc.relay.enqueue(slow, "L3")
+    await until(lambda: job_statuses("L3"), lambda found: found == {"slow": "Running"})
+    await arc.relay.close()
+    got = await orders("L3"), await job_statuses("L3")
+    check("a job cut off by a shutdown: nothing saved, back in the queue", got == ([], {"slow": "Queued"}), got)
+    arc.relay._closing = False
+    got = await arc.relay._reap_stale_jobs(), await orders("L3"), await job_statuses("L3")
+    check("and the next process runs it", got == (1, ["a", "b"], {"slow": "success"}), got)
+
+    task = arc.relay.enqueue(jobs.works_the_third_time, "L4", [0.05, 0.05])
+    await task
+    first = await job_statuses("L4")
+    for _ in range(2):
+        await asyncio.sleep(0.1)
+        await arc.relay._reap_stale_jobs()
+    got = first, await job_statuses("L4"), await orders("L4")
+    check("a job may ask to run again later", got == ({"works_the_third_time": "Queued"}, {"works_the_third_time": "success"}, ["a", "try0", "try1", "try2"]), got)
+
+    arc.relay.enqueue(slow, "L5")
+    await until(lambda: job_statuses("L5"), lambda found: found == {"slow": "Running"})
+    left = await arc.pgdb.fetch_val("SELECT id FROM _job_log WHERE payload::text LIKE '%\"L5\"%'")
+    await arc.pgdb.execute("UPDATE _job_log SET claim_token = 'dead', payload = jsonb_set(payload, '{cut_off}', '2'), lease_expires_at = now() - interval '1 s' WHERE id = $1", left)
+    await arc.relay._reap_stale_jobs()
+    row = await job(left)
+    check("its process died three times: given up", (row["status"], row["error"]) == ("failed", background_jobs.GIVEN_UP), row)
 
     async def endless():
         await asyncio.sleep(60)

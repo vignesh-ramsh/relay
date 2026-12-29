@@ -37,7 +37,7 @@ from .ambient import (
     _write_depth,
     _write_frame,
 )
-from .shapes import HookEvent, RelayError, _DryRunRollback
+from .shapes import POSTCOMMIT_EVENTS, HookEvent, RelayError, _DryRunRollback
 
 # save(..., lock=True)'s wait limit. The setting is declared in register()
 # (relay/__init__.py) and resolved once at boot onto the provider
@@ -486,6 +486,12 @@ class TransactionsMixin:
                     await callback()
                 except Exception as exc:  # noqa: BLE001 - committed already; same rule as after_commit
                     self.log(f"on_commit callback failed: {type(exc).__name__}: {exc}", level="error")
+
+    def _defer(self, deferred: list, table: str, ctx: Any, succeeded: bool) -> None:
+        """Keeps one written row for the table's after_commit/on_rollback hooks. Without such a hook it is let go, or a
+        transaction of a hundred thousand rows would hold them all in memory for nothing."""
+        if self._has_hooks(table, POSTCOMMIT_EVENTS):
+            deferred.append((table, ctx, succeeded))
 
     async def _flush_postcommit(
         self, deferred: list, *, committed: bool, error: BaseException | None
