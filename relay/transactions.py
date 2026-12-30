@@ -31,6 +31,7 @@ from .ambient import (
     RequestScope,
     WriteFrame,
     _active_conn,
+    _dry_run,
     _postcommit_queue,
     _postcommit_waiters,
     _request_scope,
@@ -212,6 +213,24 @@ class TransactionsMixin:
         scope = _request_scope.get()
         return _active_conn.get() is not None or (scope is not None and scope.conn is not None)
 
+    @staticmethod
+    def _undone_later(conn: Any) -> bool:
+        """In a dry run: whether `conn` is in a transaction that something around this undoes, the write of a hook or
+        the call's own."""
+        scope = _request_scope.get()
+        return conn is _active_conn.get() or (scope is not None and conn is scope.conn)
+
+    @contextlib.asynccontextmanager
+    async def _undone(self, conn: Any):
+        """A transaction that never commits."""
+        transaction = conn.transaction()
+        await transaction.start()
+        try:
+            yield
+        finally:
+            with contextlib.suppress(Exception):  # a connection that is lost has undone it already
+                await transaction.rollback()
+
     async def _open_scope(self, scope: RequestScope) -> None:
         """Starts the run's transaction, if this is its first write. Called with `scope.lock` held."""
         if scope.conn is not None:
@@ -231,10 +250,10 @@ class TransactionsMixin:
         """One run, one transaction. Everything the function writes through arc.relay commits together
         when it returns, and none of it does if it raises; jobs it queued are saved in the same commit.
         Nothing is opened for a call that never writes, and a new one is always independent of the one
-        around it.
+        around it. In a dry run (a GET) it is always undone, and no hook hears of it.
 
         `new_transaction=True` opts a single write out: it commits at once, whatever happens to the call."""
-        scope = RequestScope()
+        scope = RequestScope(undo=_dry_run.get())
         tokens = [
             (var, var.set(value))
             for var, value in (
@@ -266,7 +285,7 @@ class TransactionsMixin:
         failed_here: BaseException | None = None
         async with scope.lock:
             try:
-                if error is None:
+                if error is None and not scope.undo:
                     if any(g.row is not None for g in scope.waiters):
                         await self._open_scope(scope)
                         await self._store_queued_jobs(scope.conn, scope.waiters)
@@ -277,7 +296,7 @@ class TransactionsMixin:
             finally:
                 scope.closed = True
                 if scope.conn is not None:
-                    if error is not None:
+                    if error is not None or scope.undo:
                         # A commit that failed has already ended it; the pool resets the connection anyway.
                         with contextlib.suppress(Exception):
                             await scope.transaction.rollback()
@@ -299,8 +318,9 @@ class TransactionsMixin:
         scope.held_locks.clear()
         # From here on the call's transaction is over: what an after_commit hook writes is its own.
         _request_scope.set(None)
-        await self._resolve_postcommit_waiters(committed=error is None)
-        await self._flush_postcommit(scope.deferred, committed=error is None, error=error)
+        await self._resolve_postcommit_waiters(committed=error is None and not scope.undo)
+        if not scope.undo:
+            await self._flush_postcommit(scope.deferred, committed=error is None, error=error)
         if failed_here is not None:
             raise failed_here
 
@@ -436,13 +456,7 @@ class TransactionsMixin:
             raise
         else:
             if outermost:
-                # Deliberately NOT gated on dry_run, unlike the hook flush
-                # just below: enqueue() has never taken dry_run into account
-                # (see ambient.py's _dry_run docstring — it protects a
-                # background job's OWN writes, not whether the job gets
-                # dispatched at all) and this durable path must not start
-                # now, silently, only during a real write.
-                await self._resolve_postcommit_waiters(committed=True)
+                await self._resolve_postcommit_waiters(committed=not dry_run)
                 if not dry_run:
                     with self._outside_request():
                         await self._flush_postcommit(deferred, committed=True, error=None)
@@ -516,7 +530,10 @@ class TransactionsMixin:
         """Drop-in replacement for `async with conn.transaction():` in every
         write primitive below. Runs the caller's body (hooks + the real
         INSERT/UPDATE/DELETE, via `RETURNING *` so ctx.new reflects real
-        server-computed defaults/triggers) exactly as normal; if `dry_run`,
+        server-computed defaults/triggers) exactly as normal. In a `dry_run`
+        the call's own transaction is undone when the call ends, so that what
+        it does next still finds this write, as it would for real. Only a write
+        that is not part of it (new_transaction=True) is undone here:
         raises a sentinel right after the body completes — still INSIDE
         conn.transaction()'s own `async with`, so asyncpg rolls back for
         real — then swallows it here so the caller sees a normal return,
@@ -526,9 +543,12 @@ class TransactionsMixin:
         try:
             async with conn.transaction():
                 yield
-                if dry_run:
-                    raise _DryRunRollback()
                 frame, scope = _write_frame.get(), _request_scope.get()
+                if dry_run:
+                    nested = frame is not None and frame.parent is not None  # in a hook: undone with the write around it
+                    if nested or (scope is not None and conn is scope.conn):
+                        return
+                    raise _DryRunRollback()
                 if frame is not None and frame.parent is None and (scope is None or scope.waiters is not frame.root):
                     # The real transaction, about to commit: the jobs its hooks queued go with it.
                     await self._store_queued_jobs(conn, frame.gates)

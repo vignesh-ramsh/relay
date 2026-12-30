@@ -14,11 +14,13 @@ the single shared RelayProvider instance everywhere, including
 
 from __future__ import annotations
 
+import contextlib
 import re
 from typing import Any
 from uuid import UUID
 
 from . import query
+from .ambient import _dry_run
 from .resolvers import FieldResolver
 
 # list()'s row cap (§9/§3 — the doc's own "the day a 2M-row
@@ -444,7 +446,12 @@ class ReadsMixin:
         is part of the call's transaction like any save(); new_transaction=True makes it commit on its own. PostgreSQL
         runs a few statements only outside a transaction (VACUUM, CREATE INDEX CONCURRENTLY): give those
         new_transaction=True. A SELECT that calls a function of yours that writes looks like a read: save something
-        first, or call the function from a statement such as CALL or DO, if it must be undone with the rest."""
-        async with self._connection(new_transaction=new_transaction, write=_changes_data(statement)) as conn:
-            rows = await conn.fetch(statement, *params)
+        first, or call the function from a statement such as CALL or DO, if it must be undone with the rest.
+
+        In a dry run (a GET) what it changes is undone like any save(), with new_transaction=True too."""
+        changes = new_transaction or _changes_data(statement)
+        async with self._connection(new_transaction=new_transaction, write=changes) as conn:
+            undone_here = changes and _dry_run.get() and not self._undone_later(conn)
+            async with self._undone(conn) if undone_here else contextlib.nullcontext():
+                rows = await conn.fetch(statement, *params)
         return [dict(r) for r in rows]

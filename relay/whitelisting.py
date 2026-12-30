@@ -614,7 +614,8 @@ class WhitelistingMixin:
         queue: asyncio.Queue = asyncio.Queue()
         token = _active_stream.set(queue)
         try:
-            joins = self._transaction_open() or self._joinable_scope() is not None or _dry_run.get()
+            joins = self._transaction_open() or self._joinable_scope() is not None
+            dry_run = _dry_run.get()
 
             async def work() -> Any:
                 if joins:  # arc.relay.call() from a job or an API: part of that one's transaction
@@ -640,7 +641,8 @@ class WhitelistingMixin:
                         return
             finally:
                 get_next.cancel()
-                if joins and not task.done():  # the transaction it writes to is about to end without it
+                # The transaction it writes to is about to end without it; and a dry run has nothing to finish.
+                if (joins or dry_run) and not task.done():
                     task.cancel()
                     await asyncio.wait({task})
         finally:
@@ -878,11 +880,8 @@ class WhitelistingMixin:
             ctx_token = _call_context.set(call_ctx)
             try:
                 with _span_cm:
-                    if dry_run_signal:  # every write rolls itself back; there is nothing to commit
+                    async with self._request_transaction():  # undone at the end in a dry run
                         result = await wf.fn(**kwargs)
-                    else:
-                        async with self._request_transaction():
-                            result = await wf.fn(**kwargs)
             except RelayError as exc:
                 if exc.public_message != exc.message:
                     # an internal fault, or a detail the caller must not see: the gateway answers it
@@ -925,9 +924,7 @@ class WhitelistingMixin:
                     inner_ctx_token = _call_context.set(call_ctx)
                     # A generator writes while it is being sent, so its transaction spans the sending.
                     one_transaction = (
-                        contextlib.nullcontext()
-                        if dry_run_signal or stream.owns_transaction
-                        else self._request_transaction()
+                        contextlib.nullcontext() if stream.owns_transaction else self._request_transaction()
                     )
                     try:
                         async with one_transaction:

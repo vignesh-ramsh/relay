@@ -40,16 +40,17 @@ _active_conn: ContextVar[Any | None] = ContextVar("arc_relay_active_conn", defau
 _write_depth: ContextVar[int] = ContextVar("arc_relay_write_depth", default=0)
 
 # Set for the duration of a GET-triggered whitelisted call (_wire_gateway_route,
-# below) — read by every write primitive to decide whether its own
-# conn.transaction() should actually commit. Same task-scoped-and-inherited
-# contextvar property as _active_conn: a hook's own nested arc.relay.save()
-# call correctly inherits the outer request's dry-run status with no extra
-# plumbing. Scoped to arc.relay.save/save_many/delete/delete_many ONLY — it
-# cannot and does not make safe anything else a whitelisted function does
-# (arc.mail.send(), arc.relay.enqueue(), a raw arc.relay.sql() write, an
-# external HTTP call, admin's own DDL-applying endpoints) — those remain the
-# function author's own responsibility to guard, via the `dry_run` kwarg
-# injection (WhitelistedFunction.wants_dry_run) if they choose to.
+# below). Such a call has one transaction, as any other, but it is undone at the
+# end (RequestScope.undo): what save(), delete() and sql() changed, together. A
+# write with new_transaction=True is undone by itself. enqueue() checks the job
+# and does not queue it, so no mail is sent either (arc.mail.send() queues a
+# job). Task-scoped and inherited like _active_conn, so a hook's own nested
+# calls follow it with no extra plumbing.
+#
+# What it cannot undo is what does not go through relay: a call to another
+# service, a stored file, arc.pgdb and arc.redix used directly. A function that
+# does such things can ask for the `dry_run` argument
+# (WhitelistedFunction.wants_dry_run) or allow only POST.
 _dry_run: ContextVar[bool] = ContextVar("arc_relay_dry_run", default=False)
 
 # Which hook events (if any) the CURRENTLY-EXECUTING save/save_many/delete/
@@ -173,11 +174,13 @@ class RequestScope:
     """The transaction of one run of something: an API call, a job, an `arc` command, a routine, a stream's work
     (RelayProvider._request_transaction). It is opened by the run's first write, joined by everything the run
     does afterwards, and committed once, when the function returns. "The call" below means any of these.
+    In a dry run (a GET) it is undone at that point instead: `undo`.
 
     One object shared by every task the call starts (asyncio.gather), so `lock` lets them use the single
     connection one at a time."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, undo: bool = False) -> None:
+        self.undo = undo
         self.conn: Any = None
         self.connection_cm: Any = None
         self.transaction: Any = None
@@ -190,7 +193,7 @@ class RequestScope:
         self.name_locks: dict[str, asyncio.Lock] = {}
 
 
-# The run in progress, or None: a GET (a dry run), a hook after the commit, `arc console`, a script of your own.
+# The run in progress, or None: a hook after the commit, `arc console`, a script of your own.
 _request_scope: ContextVar[RequestScope | None] = ContextVar("arc_relay_request_scope", default=None)
 
 # The on-the-wire label names a CallContext travels under when a job has to

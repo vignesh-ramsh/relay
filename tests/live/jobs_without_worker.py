@@ -162,6 +162,15 @@ async def claims(check):
         got = str(error)
     check("a function without async is refused when it is queued", "write it as `async def`" in (got or ""), got)
 
+    token = relay._dry_run.set(True)  # as in a GET call
+    try:
+        got = await arc.relay.enqueue(two, "K1"), await arc.relay.enqueue(lambda: two("K1"))
+    finally:
+        relay._dry_run.reset(token)
+    await arc.relay.wait_for_enqueued()
+    got = got, await orders("K1"), await job_statuses("K1")
+    check("a job queued in a dry run is not run", got == ((None, None), [], {}), got)
+
     for name, private, forgets in (("K1", True, True), ("K2", False, False)):
         await arc.relay.enqueue(jobs.two, name, forget_args=private)
         row = (await arc.pgdb.fetch("SELECT status, payload FROM _job_log WHERE payload->>'qualname' = 'two' ORDER BY queued_at DESC LIMIT 1"))[0]

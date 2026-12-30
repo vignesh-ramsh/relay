@@ -277,6 +277,15 @@ class BackgroundJobsMixin:
         task._arc_waiters = waiters
         return self._track_task(task)
 
+    def _not_queued(self, name: str) -> asyncio.Task:
+        """What enqueue() gives in a dry run: a Task with nothing to do."""
+        self.log(f"job {name} was not queued: a GET or QUERY call is a dry run. Use POST to run it.", level="warning")
+
+        async def nothing() -> None:
+            return None
+
+        return self._track_task(asyncio.create_task(nothing()))
+
     def _dispatch_module_allowed(self, module_path: str | None) -> bool:
         """Whether `module_path` names code this project is willing to
         import-and-call from a `_job_log` row's own payload.
@@ -350,9 +359,9 @@ class BackgroundJobsMixin:
             (its work silently lost — only a log line, nothing raised to
             anyone) or, worse, issue queries on a connection another
             request is actively using.
-          * `_dry_run` — a job enqueued during a GET inherited dry_run=True
-            and silently rolled back every write it made, forever, with no
-            error anywhere.
+          * `_dry_run` — a job is a run of its own. (A job queued in a dry run
+            is not queued at all, see enqueue(); this is for what else is
+            started from one.)
           * `_postcommit_queue` — the enclosing write's deferred hook list.
             A background job's own writes are their own outermost
             transaction and must flush their own hooks, not append to a
@@ -482,6 +491,9 @@ class BackgroundJobsMixin:
         `forget_args=True` is for a job that is given something private, such as an email: once it has succeeded, what
         it was given is taken out of the job log. Until then it has to be there, or the job could not be run again.
 
+        In a dry run (a GET) the job is checked as always, but not queued, and the log says so. The Task returned
+        is then already done.
+
         Four paths, in order:
         1. `fn` is already a `@arc.relay.task(...)`-declared task
            (`arc.lineup.is_task(fn)`) — dispatched via its own `.kiq()`,
@@ -610,15 +622,16 @@ class BackgroundJobsMixin:
             # Raises TypeError here, synchronously, before any Task exists, if `fn` can't be found again by
             # a worker process.
             job = lineup.prepare_job(fn, args, kwargs, queue=queue, forget_args=forget_args)
+            if _dry_run.get():
+                return self._not_queued(job.row["task_name"])
             gate = _await_gate(job.row)
 
             async def _handoff() -> Any:
                 if gate is not None and not await gate:
                     return None
                 # Only pushes a message to Redis — but it still must not
-                # run holding the enclosing write's DB connection, and a
-                # handoff during a GET must not be silently dry-run'd into
-                # doing nothing. Same detachment as the fallback below.
+                # run holding the enclosing write's DB connection. Same
+                # detachment as the fallback below.
                 self._detach_request_scoped_state()
                 return await lineup.dispatch_job(job, stored=gate is not None and gate.stored is not None)
 
@@ -639,6 +652,8 @@ class BackgroundJobsMixin:
         if inspect.isfunction(fn) and fn.__name__ != "<lambda>" and not inspect.iscoroutinefunction(inspect.unwrap(fn)):
             # as lineup refuses it: it would run, and then be recorded as failed
             raise TypeError(f"'{fn.__module__}.{fn.__qualname__}' can't be a job: write it as `async def`.")
+        if _dry_run.get():
+            return self._not_queued(getattr(fn, "__qualname__", None) or repr(fn))
 
         # Captured HERE, in the caller's own context, not inside the task —
         # _detach_request_scoped_state() deliberately leaves _call_context
