@@ -46,6 +46,7 @@ from .ambient import (
     _postcommit_waiters,
     _request_scope,
     _write_frame,
+    _request,
 )
 from .shapes import CallContext, RetryLater
 
@@ -375,6 +376,8 @@ class BackgroundJobsMixin:
             and never will from in here).
           * `_active_stream` — publish() from a detached job would push
             into a response stream that has already been sent and closed.
+          * `_request` — the web request is over; arc.relay.request() is None
+            in a job, wherever it runs.
 
         `_call_context` (request_id / user / roles) is deliberately NOT
         cleared: it is plain immutable data holding no connection and no
@@ -388,6 +391,7 @@ class BackgroundJobsMixin:
         _request_scope.set(None)
         _write_frame.set(None)
         _active_stream.set(None)
+        _request.set(None)
 
     def register_tasks(self, tasks_dir: str | Path) -> None:
         tasks_dir = Path(tasks_dir)
@@ -673,6 +677,7 @@ class BackgroundJobsMixin:
                 "qualname": qualname,
                 "args": list(args),
                 "kwargs": kwargs,
+                "context": self._caller_labels(),  # for a re-run after a crash, see _reap_stale_jobs()
             }
             if forget_args:
                 payload["forget_args"] = True
@@ -1088,8 +1093,12 @@ class BackgroundJobsMixin:
             # Re-run as whoever queued it: what the job writes is recorded as that person (or CLI user), not as
             # nobody. Each row runs in its own task, so this binding stays with that one job.
             payload = row["payload"] or {}
-            actor = row["triggered_by"] or f"job:{payload.get('module')}.{payload.get('qualname')}"
-            _call_context.set(CallContext(request_id=row["request_id"], actor=actor))
+            if payload.get("context"):
+                _call_context.set(self._context_from_labels(payload["context"]))
+            else:  # queued by nobody known, or before jobs kept their caller: a name to record, no roles
+                actor = row["triggered_by"] or f"job:{payload.get('module')}.{payload.get('qualname')}"
+                _call_context.set(CallContext(request_id=row["request_id"], actor=actor))
+            _request.set(None)
             try:
                 await self._run_claimed_job_log_row(row)
             except Exception as exc:  # noqa: BLE001 - already recorded on the row; keep reaping

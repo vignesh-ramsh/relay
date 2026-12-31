@@ -12,7 +12,7 @@ import asyncio
 from contextvars import ContextVar
 from typing import Any
 
-from .shapes import _EMPTY_CALL_CONTEXT, CallContext
+from .shapes import _EMPTY_CALL_CONTEXT, CallContext, RequestInfo
 
 # Cap on how deep a write can nest inside another write's own hooks (a
 # hook calling arc.relay.save()/delete(), whose own hook calls another,
@@ -200,11 +200,15 @@ _request_scope: ContextVar[RequestScope | None] = ContextVar("arc_relay_request_
 # cross a PROCESS boundary (see context_labels()/use_context_labels()). The
 # `arc_ctx_` prefix keeps them unambiguously ours: a TaskIQ message also
 # carries TaskIQ's own labels (`schedule`, `schedule_id`), and a future
-# layer may add more — the decoder reads only these three keys and ignores
+# layer may add more — the decoder reads only these keys and ignores
 # everything else rather than assuming it owns the whole label dict.
+_CTX_LABEL_PREFIX = "arc_ctx_"
 _CTX_LABEL_REQUEST_ID = "arc_ctx_request_id"
 _CTX_LABEL_USER = "arc_ctx_user"
+_CTX_LABEL_USERNAME = "arc_ctx_username"
+_CTX_LABEL_FULLNAME = "arc_ctx_fullname"
 _CTX_LABEL_ROLES = "arc_ctx_roles"
+_CTX_LABEL_CLI = "arc_ctx_cli"
 _CTX_LABEL_ACTOR = "arc_ctx_actor"
 
 # WHO and WHICH REQUEST the current call belongs to — deliberately plain,
@@ -214,6 +218,12 @@ _CTX_LABEL_ACTOR = "arc_ctx_actor"
 # which clears every other contextvar it inherits and keeps only this one.
 # Empty (the default) whenever nothing set it: a CLI run, a test, a
 # scheduled task with no originating request. Never an error to read.
+# Read it through RelayProvider.context(), which knows a CLI run from the
+# others; the default object itself means "nobody bound anything".
 _call_context: ContextVar[CallContext] = ContextVar(
     "arc_relay_call_context", default=_EMPTY_CALL_CONTEXT
 )
+
+# The web request being answered (arc.relay.request()). Unlike the call
+# context it must NOT outlive the request, so a background job clears it.
+_request: ContextVar[RequestInfo | None] = ContextVar("arc_relay_request", default=None)

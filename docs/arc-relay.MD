@@ -1563,22 +1563,70 @@ pruning**, so without `lineup` those two never run.
 
 ### 9.1 `arc.relay.context()`
 
-**What it does:** Returns a `CallContext` (`request_id`, `user` — the
-caller's username — `roles`) describing the CURRENT request, readable from
-anywhere downstream: a hook, a nested save, a background job the request
-enqueued.
-
-**When to use it:** Whenever you need to know who's actually behind the
-current call, without threading an explicit parameter through everything.
+**What it does:** Says who is behind the current call, from anywhere
+downstream of it: a helper, a hook, a nested save, a background job the
+request queued. It is always a real object, never `None`.
 
 ```python
-async def some_hook(ctx):
-    who = arc.relay.context().user   # the username of whoever triggered this write
+@arc.relay.before_save
+async def only_hr(ctx):                  # ctx is the row being written...
+    caller = arc.relay.context()         # ...the caller is this
+    if not caller.has_role("HR Manager"):
+        arc.relay.throw("Not allowed", status=403, code="forbidden")
 ```
 
-Outside of any request (a CLI run, a test, a scheduled task with no
-originating request) every field is simply empty — never `None`-checking
-required, always a real object.
+| Name             | What you get |
+|------------------|--------------|
+| `user`           | Their e-mail |
+| `username`       | Their username, or `None` if they have none |
+| `fullname`       | Their full name, or `None` if they have none |
+| `roles`          | A tuple of role names |
+| `has_role(name)` | Whether they hold that role. Use this, not `name in roles`: it knows `"*"` means every role |
+| `request_id`     | This request's correlation id. A client can choose it (`X-Request-ID`), so use it for tracing, never for security |
+| `is_cli`         | `True` for an `arc ...` command and the jobs it queued |
+
+| Caller                                | `user`                 | `username`, `fullname` | `roles` |
+|---------------------------------------|------------------------|------------------------|---------|
+| Signed in                             | e-mail                 | theirs                 | all their roles (a Superuser also has `"*"`) |
+| An API key                            | its owner's e-mail     | its owner's            | only the key's own scopes, less any its owner has since lost |
+| A web request, nobody signed in       | `"guest"`              | `"guest"`              | `("Guest",)` |
+| An `arc ...` command                  | `"cli:<os user>@<host>"` | `None`               | `("*",)` |
+| A job                                 | whoever queued it, as above — also when it is re-run after a crash | | |
+| A cron job, a script, a test          | `None`                 | `None`                 | `()` |
+
+- **Is anybody signed in?** `if caller.user:` does not tell you: `"guest"` is
+  true as well. Compare `caller.user == "guest"`.
+- **An `arc ...` command passes every `has_role()` check**, seed routines and
+  imports included. Put rules about the data itself (valid dates, a known
+  status) in `validate` without a role check.
+- A `lineup` worker is started by `arc lineup worker`, but it is not a
+  command: work that arrives with nobody named has no roles.
+
+### 9.1a `arc.relay.request()`
+
+**What it does:** Describes the web request being answered, from anywhere
+downstream of it. It is `None` when there is none: in a background job, an
+`arc ...` command, a script or a test.
+
+```python
+req = arc.relay.request()
+agent = req.header.get("User-Agent") if req else None
+```
+
+| Name               | What you get |
+|--------------------|--------------|
+| `method`           | `"POST"` |
+| `client_ip`        | The caller's real IP (proxy-aware) |
+| `auth_mode`        | `"session"`, `"api_key"`, or `None` when nobody is signed in |
+| `header.get(name)` | `Referer`, `User-Agent` or any `sec-ch-ua*` header, in any case; `None` when the client did not send it |
+
+- **Asking for any other header raises**, so "not readable here" is never
+  mistaken for "not sent". The rest include the session cookie and the API
+  key. An endpoint that needs one declares a `headers` parameter (§5.3).
+- **A client can send anything in these headers.** Use them for logs and
+  statistics, never to decide what someone may do.
+- `sec-ch-ua*` comes from Chromium browsers only, over HTTPS or localhost.
+- A job that needs one of these values takes it as an argument.
 
 ### 9.2 `context_labels()` / `use_context_labels()`
 
@@ -1599,7 +1647,7 @@ else. The first of these that applies:
 
 | Situation                                              | Recorded as                         |
 |--------------------------------------------------------|-------------------------------------|
-| A web request by a signed-in user                      | their username                      |
+| A web request by a signed-in user                      | their username (`context().username`; the e-mail for an account with none yet) |
 | A background job                                       | whoever queued it (as below), carried to the worker — also when the job is re-run after a crash |
 | A job fired by a `cron` schedule                       | `cron:<task>`                       |
 | A job that arrived with nobody named                   | `job:<task>`                        |
@@ -1607,9 +1655,9 @@ else. The first of these that applies:
 | Any `arc ...` command: a plugin's CLI, routines, `arc pgdb migrate` | `cli:<os user>@<host>`, e.g. `cli:vignesh@build-01` |
 | Nothing known (a bare script, a test)                  | `None`                              |
 
-`context().user` is only ever the signed-in user's username (or `None`) — the
-CLI, cron and guest names never appear there, so nothing mistakes them for
-a signed-in identity.
+`actor()` is only what gets recorded. Compare a row's `created_by` with it,
+not with `context().user`, which is the e-mail. To decide what someone may do, use
+`context().has_role(...)`: a cron job has an actor but no roles.
 
 Code that writes `created_by`/`updated_by` with raw SQL should use it too:
 
@@ -1889,7 +1937,8 @@ Postgres's own row lock and so also works across worker processes without
 `arc.relay.save_many(table, rows, skip_hooks=True)`.
 
 **"I want to know who's calling, deep inside a hook."** →
-`arc.relay.context().user`.
+`arc.relay.context()` for the user and their roles, `arc.relay.request()`
+for the method, IP and browser.
 
 **"I only need to know if something exists, not fetch it."** →
 `arc.relay.exists(table, filters)`.
@@ -1972,6 +2021,8 @@ Postgres's own row lock and so also works across worker processes without
 | Cache a value                                                          | `await arc.relay.cache_set/get/delete(key, ...)`     |
 | Prevent two callers from racing                                        | `async with arc.relay.lock(name):`                   |
 | Know who's calling, right now                                          | `arc.relay.context()`                                |
+| May the caller do this?                                                | `arc.relay.context().has_role(name)`                 |
+| Know the method, IP, sign-in mode or browser, right now                | `arc.relay.request()`                                |
 | Who a write is recorded as, right now                                  | `arc.relay.actor()`                                  |
 | Log a message                                                            | `arc.relay.log(message, level=...)`                  |
 | Health report                                                            | `await arc.relay.health()`                           |

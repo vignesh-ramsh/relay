@@ -29,8 +29,8 @@ from uuid import UUID
 
 import arc
 
-from .ambient import _active_stream, _call_context, _dry_run
-from .shapes import CallContext, RelayError, RelayStream, WhitelistedFunction
+from .ambient import _active_stream, _call_context, _dry_run, _request
+from .shapes import RelayError, RelayStream, WhitelistedFunction, _request_info, _web_context
 
 _logger = logging.getLogger("relay")
 
@@ -725,7 +725,6 @@ class WhitelistingMixin:
             # docstring — this is what makes the boot-time error safe to
             # remove: the request-time 403 below was ALREADY correct).
             identity = getattr(request, "identity", None)
-            caller_roles = set(getattr(identity, "roles", None) or [])
             request_id = getattr(request, "request_id", None)
             authorize(request)
             try:
@@ -843,12 +842,8 @@ class WhitelistingMixin:
             # call — hooks, nested writes, and (deliberately, unlike every
             # other contextvar here) any background job enqueued during it.
             # Built from server-resolved values only, never from kwargs.
-            call_ctx = CallContext(
-                request_id=request_id,
-                # The email only for an account that has no username yet: `user` empty would mean "not signed in".
-                user=getattr(identity, "username", None) or getattr(identity, "email", None),
-                roles=tuple(sorted(caller_roles)),
-            )
+            call_ctx = _web_context(identity, request_id)
+            request_info = _request_info(request, identity)
             # Span covers exactly this HTTP-triggered invocation of wf.fn —
             # the direct/CLI/queued-task path (call(), below) deliberately
             # does NOT get one this pass, per arc.tracing's own "CLI
@@ -878,6 +873,7 @@ class WhitelistingMixin:
             )
             token = _dry_run.set(dry_run_signal)
             ctx_token = _call_context.set(call_ctx)
+            request_token = _request.set(request_info)
             try:
                 with _span_cm:
                     async with self._request_transaction():  # undone at the end in a dry run
@@ -892,6 +888,7 @@ class WhitelistingMixin:
             finally:
                 _dry_run.reset(token)
                 _call_context.reset(ctx_token)
+                _request.reset(request_token)
             if isinstance(result, RelayStream):
                 # A stream is a live read, not a write whose outcome needs
                 # hiding behind X-Dry-Run — GET already means "safe" for
@@ -926,6 +923,7 @@ class WhitelistingMixin:
                     one_transaction = (
                         contextlib.nullcontext() if stream.owns_transaction else self._request_transaction()
                     )
+                    inner_request_token = _request.set(request_info)
                     try:
                         async with one_transaction:
                             try:
@@ -936,6 +934,7 @@ class WhitelistingMixin:
                     finally:
                         _dry_run.reset(inner_token)
                         _call_context.reset(inner_ctx_token)
+                        _request.reset(inner_request_token)
 
                 return StreamResponse(source=_dry_run_scoped(result))
             if isinstance(result, FileResponse):

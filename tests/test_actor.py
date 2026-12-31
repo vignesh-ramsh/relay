@@ -89,7 +89,8 @@ def test_the_order_of_who_counts():
     assert asyncio.run(actor()) == "cli:vignesh@build-01"  # the arc CLI
     assert _in_context(request_id="r1")(actor()) == "guest"  # a web request, nobody signed in
     assert _in_context(actor="cron:hr.nightly")(actor()) == "cron:hr.nightly"
-    assert _in_context(request_id="r1", user="ada", actor="cron:x")(actor()) == "ada"
+    assert _in_context(request_id="r1", user="ada@x.io", username="ada", actor="cron:x")(actor()) == "ada"
+    assert _in_context(request_id="r1", user="ada@x.io")(actor()) == "ada@x.io"  # an account with no username yet
 
 
 def test_every_write_records_the_actor_and_by_is_gone():
@@ -127,7 +128,7 @@ def test_a_job_carries_who_queued_it_across_processes():
 
     set_process_actor("cli:vignesh@build-01")
     sent = asyncio.run(labels())
-    assert sent["arc_ctx_actor"] == "cli:vignesh@build-01" and "arc_ctx_user" not in sent
+    assert sent["arc_ctx_user"] == "cli:vignesh@build-01" and "arc_ctx_actor" not in sent
 
     signed_in = _in_context(request_id="r1", user="ada")(labels())
     assert signed_in["arc_ctx_user"] == "ada" and "arc_ctx_actor" not in signed_in

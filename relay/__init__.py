@@ -52,10 +52,15 @@ from . import _maintenance, query
 from ._maintenance import DEFAULT_RETENTION_DAYS as _JOB_LOG_RETENTION_DEFAULT_DAYS
 from .ambient import (
     _CTX_LABEL_ACTOR,
+    _CTX_LABEL_CLI,
+    _CTX_LABEL_FULLNAME,
+    _CTX_LABEL_PREFIX,
     _CTX_LABEL_REQUEST_ID,
     _CTX_LABEL_ROLES,
     _CTX_LABEL_USER,
+    _CTX_LABEL_USERNAME,
     _call_context,
+    _request,
 )
 from .ambient import _MAX_WRITE_DEPTH as _MAX_WRITE_DEPTH
 from .ambient import _active_conn as _active_conn
@@ -80,6 +85,7 @@ from .reads import (
     ReadsMixin,
 )
 from .resolvers import FieldResolver as FieldResolver
+from .shapes import _ANY_ROLE
 from .shapes import _EMPTY_CALL_CONTEXT as _EMPTY_CALL_CONTEXT
 from .shapes import POSTCOMMIT_EVENTS as POSTCOMMIT_EVENTS
 from .shapes import PRECOMMIT_EVENTS as PRECOMMIT_EVENTS
@@ -90,6 +96,7 @@ from .shapes import (
     HookFn,
     RelayError,
     RetryLater,
+    RequestInfo,
     WhitelistedFunction,
 )
 from .shapes import HookEvent as HookEvent
@@ -212,6 +219,7 @@ class RelayProvider(
         self._worker_id = f"relay-{uuid.uuid4().hex[:12]}"
         self._reap_task: asyncio.Task | None = None
         self._closing = False  # a job cancelled now was cut off by the shutdown, not by whoever queued it
+        self._is_service = False  # see run_as_service()
 
     # Hook registration/dispatch (register_hooks, add_hook, _decorator_for,
     # the 7 event properties, _has_hooks, _run_hooks, _run_hooks_resolved)
@@ -219,27 +227,41 @@ class RelayProvider(
     # it, see the class declaration below.
 
     def context(self) -> CallContext:
-        """Who is asking, and as part of which request — readable from
-        anywhere downstream of a Gateway call (a hook, a nested save, a
-        background job enqueued by that request) with no plumbing.
+        """Who is asking — `user`, `username`, `fullname`, `roles`, `has_role(name)`, `request_id`, `is_cli` —
+        readable from anywhere downstream of a request: a helper, a hook, a nested save, a job it queued. Always
+        a real CallContext, never None; see its docstring for what each kind of caller looks like.
 
-        Always returns a real CallContext, never None: outside any request
-        (a CLI run, a test, a `lineup` scheduled task) every field is
-        simply empty, so a caller never needs a None check. See
-        CallContext's own docstring for why it carries plain data rather
-        than the live identity object."""
-        return _call_context.get()
+        An `arc ...` command is `cli:<os user>@<host>` with every role. That needs all of: nothing bound a
+        context, the process was started by the `arc` CLI, and it is not a long-running service (run_as_service).
+        Anything else with nobody behind it has no user and no roles."""
+        ctx = _call_context.get()
+        if ctx is not _EMPTY_CALL_CONTEXT or self._is_service:
+            return ctx
+        who = process_actor()
+        return ctx if who is None else CallContext(user=who, roles=(_ANY_ROLE,), is_cli=True)
+
+    def request(self) -> RequestInfo | None:
+        """The web request being answered — `method`, `client_ip`, `auth_mode`, `header.get(name)` — readable from
+        anywhere downstream of it. None in a background job, an `arc ...` command, a script or a test."""
+        return _request.get()
+
+    def run_as_service(self) -> None:
+        """Called once by a long-running process that is started through the `arc` CLI but runs other people's
+        work (a `lineup` worker or scheduler): from here on, work with nobody named behind it has no roles,
+        instead of counting as a command typed by whoever started the process."""
+        self._is_service = True
 
     def actor(self) -> str | None:
         """Who to record as created_by / updated_by for a write made right now. save()/delete() and their
         bulk forms always use this; there is no way to pass a different one. Code that writes those
-        columns with raw SQL should use it too. In order: the signed-in user's username; the context's own
+        columns with raw SQL should use it too. In order: the signed-in user's username
+        (their e-mail for an account that has none yet); the context's own
         actor (`cron:<task>`, `job:<task>`, or the CLI user a job was queued by); `guest` for a web
         request with nobody signed in; whoever this process runs for (`cli:<os user>@<host>` under the
         `arc` CLI). None only when nothing at all is known (a bare script or a test)."""
         ctx = _call_context.get()
-        if ctx.user:
-            return ctx.user
+        if ctx.username or ctx.user:
+            return ctx.username or ctx.user
         if ctx.actor:
             return ctx.actor
         if ctx.request_id is not None:
@@ -274,6 +296,12 @@ class RelayProvider(
             labels[_CTX_LABEL_REQUEST_ID] = ctx.request_id
         if ctx.user is not None:
             labels[_CTX_LABEL_USER] = ctx.user
+        if ctx.username is not None:
+            labels[_CTX_LABEL_USERNAME] = ctx.username
+        if ctx.fullname is not None:
+            labels[_CTX_LABEL_FULLNAME] = ctx.fullname
+        if ctx.is_cli:
+            labels[_CTX_LABEL_CLI] = "1"
         if ctx.roles:
             labels[_CTX_LABEL_ROLES] = arc.codec.encode(list(ctx.roles)).decode()
         # A job queued with no signed-in user still records who queued it (a CLI user, a cron task, a guest).
@@ -287,6 +315,33 @@ class RelayProvider(
         # CallContext, so a caller can still skip labelling entirely.
         labels.update(arc.tracing.current_trace_labels())
         return labels
+
+    def _caller_labels(self) -> dict[str, str]:
+        """context_labels() without the tracing ones: what a durable job's row keeps, so that a re-run after a
+        crash still knows who queued it."""
+        return {k: v for k, v in self.context_labels().items() if k.startswith(_CTX_LABEL_PREFIX)}
+
+    @staticmethod
+    def _context_from_labels(labels: dict) -> CallContext:
+        """The CallContext that context_labels() encoded. A malformed `roles` is dropped and the rest kept."""
+        roles: tuple[str, ...] = ()
+        raw_roles = labels.get(_CTX_LABEL_ROLES)
+        if raw_roles:
+            try:
+                decoded = arc.codec.decode(raw_roles.encode() if isinstance(raw_roles, str) else raw_roles)
+                if isinstance(decoded, list):
+                    roles = tuple(str(r) for r in decoded)
+            except Exception:  # noqa: BLE001 - provenance metadata must never break the job
+                _logger.warning("could not decode %s from job labels", _CTX_LABEL_ROLES)
+        return CallContext(
+            request_id=labels.get(_CTX_LABEL_REQUEST_ID),
+            user=labels.get(_CTX_LABEL_USER),
+            username=labels.get(_CTX_LABEL_USERNAME),
+            fullname=labels.get(_CTX_LABEL_FULLNAME),
+            roles=roles,
+            is_cli=bool(labels.get(_CTX_LABEL_CLI)),
+            actor=labels.get(_CTX_LABEL_ACTOR),
+        )
 
     @contextlib.contextmanager
     def use_context_labels(self, labels: Any):
@@ -308,23 +363,8 @@ class RelayProvider(
         the roles are dropped, the request_id/user are kept, and the work
         still runs."""
         labels = labels or {}
-        roles: tuple[str, ...] = ()
-        raw_roles = labels.get(_CTX_LABEL_ROLES)
-        if raw_roles:
-            try:
-                decoded = arc.codec.decode(
-                    raw_roles.encode() if isinstance(raw_roles, str) else raw_roles
-                )
-                if isinstance(decoded, list):
-                    roles = tuple(str(r) for r in decoded)
-            except Exception:  # noqa: BLE001 - provenance metadata must never break the job
-                _logger.warning("could not decode %s from job labels", _CTX_LABEL_ROLES)
-        ctx = CallContext(
-            request_id=labels.get(_CTX_LABEL_REQUEST_ID),
-            user=labels.get(_CTX_LABEL_USER),
-            roles=roles,
-            actor=labels.get(_CTX_LABEL_ACTOR),
-        )
+        ctx = self._context_from_labels(labels)
+        request_token = _request.set(None)  # a job is never inside a web request
         token = _call_context.set(ctx)
         try:
             # Same delegation as context_labels()'s own write side — a
@@ -338,6 +378,7 @@ class RelayProvider(
                 yield ctx
         finally:
             _call_context.reset(token)
+            _request.reset(request_token)
 
     # _track_task and _detach_request_scoped_state now live in relay/
     # background_jobs.py's BackgroundJobsMixin — RelayProvider inherits

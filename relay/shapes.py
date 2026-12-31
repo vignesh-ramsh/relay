@@ -374,43 +374,118 @@ class RelayStream:
             await close()
 
 
+GUEST_USER = "guest"
+GUEST_ROLE = "Guest"
+_ANY_ROLE = "*"
+
+
 @dataclass(frozen=True)
 class CallContext:
-    """Ambient "who is asking, and as part of what request" — populated at
-    the Gateway boundary (_wire_gateway_route) and readable anywhere
-    downstream via `arc.relay.context()`.
+    """Who is asking, readable anywhere downstream via `arc.relay.context()`.
 
-    Every field is a plain, immutable, JSON-encodable value on purpose.
-    The live `identity` object is deliberately NOT carried here: it can
-    hold references to a session, a cache entry, or a connection, none of
-    which are safe to hand to a background task that outlives the request
-    (that is exactly the class of bug enqueue() used to have with the
-    ambient DB connection). A whitelisted function that genuinely needs
-    the full identity object still declares an `identity` parameter and
-    gets it injected directly, unchanged.
+    | Caller                    | user             | username, fullname | roles                             |
+    |---------------------------|------------------|--------------------|-----------------------------------|
+    | signed in                 | e-mail           | theirs, if set     | all their roles                   |
+    | API key                   | owner's e-mail   | the owner's        | the key's scopes the owner still has |
+    | nobody signed in          | `guest`          | `guest`            | `("Guest",)`                      |
+    | an `arc ...` command      | `cli:<user>@<host>` | None            | `("*",)`                          |
+    | cron job, script, test    | None             | None               | `()`                              |
 
-    `request_id` is Gateway's own per-request correlation id (see
-    gateway.middleware.request_id_middleware) — the same value returned to
-    the caller in the `X-Request-ID` response header and written into
-    every `_job_log` row a job enqueued by this request produces, which is
-    what makes "this slow job came from that request" answerable at all.
-    """
+    A background job has the context of whoever queued it.
+
+    Every field is a plain, immutable, JSON-encodable value on purpose: this is copied into background jobs, which
+    outlive the request. The live `identity` object can hold references that must not, so it is not here; an
+    endpoint that needs it declares an `identity` parameter. What describes the HTTP request itself is in
+    `arc.relay.request()`, which never reaches a job.
+
+    `request_id` is the gateway's correlation id: the `X-Request-ID` response header, and `request_id` on every
+    `_job_log` row the request produces. A client may choose it, so it is for tracing and never for security."""
 
     request_id: str | None = None
-    user: str | None = None  # the acting user's USERNAME — same value pgdb's
-    # created_by/updated_by audit columns store (never a UUID). Their email
-    # only for an account that has no username yet.
+    user: str | None = None
+    username: str | None = None
+    fullname: str | None = None
     roles: tuple[str, ...] = ()
-    # Who to record when there is no signed-in `user`: `cli:<os user>@<host>` for a command run from a
-    # terminal, `cron:<task>` for a scheduled job. Only ever decides created_by / updated_by; it never
-    # stands in for `user`, so nothing treats it as a signed-in identity.
+    is_cli: bool = False
+    # Who to record when there is no `user`: `cron:<task>`, `job:<task>`. Read through arc.relay.actor().
     actor: str | None = None
 
-    def is_empty(self) -> bool:
-        return self.request_id is None and self.user is None and not self.roles and self.actor is None
+    def has_role(self, role: str) -> bool:
+        """Whether the caller holds `role`. Always True for a caller with every role (`"*"`): a Superuser's
+        session, or an `arc ...` command."""
+        return _ANY_ROLE in self.roles or role in self.roles
 
 
 _EMPTY_CALL_CONTEXT = CallContext()
+
+
+def _web_context(identity: Any, request_id: str | None) -> CallContext:
+    """The context of one web request, from server-resolved values only, never from what the caller sent."""
+    if identity is None:
+        return CallContext(
+            request_id=request_id, user=GUEST_USER, username=GUEST_USER, fullname=GUEST_USER, roles=(GUEST_ROLE,)
+        )
+    return CallContext(
+        request_id=request_id,
+        user=getattr(identity, "email", None),
+        username=getattr(identity, "username", None),
+        fullname=getattr(identity, "full_name", None),
+        roles=tuple(sorted(set(getattr(identity, "roles", None) or []))),
+    )
+
+
+class RequestHeaders:
+    """The few request headers any code may read: Referer, User-Agent and sec-ch-ua*.
+
+    Nothing else is even stored here. The rest include the session cookie and the API key, which a hook or a log
+    line has no business holding; an endpoint that needs another header declares a `headers` parameter."""
+
+    __slots__ = ("_values",)
+
+    def __init__(self, headers: Any = None) -> None:
+        self._values = {k.lower(): v for k, v in (headers or {}).items() if self._readable(k.lower())}
+
+    @staticmethod
+    def _readable(name: str) -> bool:
+        return name in ("referer", "user-agent", "sec-ch-ua") or name.startswith("sec-ch-ua-")
+
+    def get(self, name: str, default: str | None = None) -> str | None:
+        """The header's value, or `default` when the client did not send it. Any case. Raises for a header that
+        is not readable here, so that is never mistaken for one that was not sent."""
+        key = name.lower()
+        if not self._readable(key):
+            raise RelayError(
+                f"arc.relay.request().header has no {name!r}: only Referer, User-Agent and sec-ch-ua* can be read "
+                f"here. Declare a `headers` parameter on the endpoint to read any other header.",
+                code="header_not_readable",
+                internal=True,
+            )
+        return self._values.get(key, default)
+
+    def __repr__(self) -> str:
+        return f"RequestHeaders({', '.join(sorted(self._values))})"  # names only: a Referer can carry a token
+
+
+@dataclass(frozen=True)
+class RequestInfo:
+    """The web request being answered, readable anywhere via `arc.relay.request()`.
+
+    `auth_mode` is how the caller signed in: "session", "api_key", or None for a guest. The headers are whatever
+    the client chose to send: fine for logs and statistics, never for deciding what someone may do."""
+
+    method: str
+    client_ip: str | None = None
+    auth_mode: str | None = None
+    header: RequestHeaders = field(default_factory=RequestHeaders)
+
+
+def _request_info(request: Any, identity: Any) -> RequestInfo:
+    return RequestInfo(
+        method=getattr(request, "method", ""),
+        client_ip=getattr(request, "client_ip", None),
+        auth_mode=getattr(identity, "auth_method", None),
+        header=RequestHeaders(getattr(request, "headers", None)),
+    )
 
 
 class _DryRunRollback(Exception):
